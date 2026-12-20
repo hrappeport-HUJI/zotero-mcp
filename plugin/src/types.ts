@@ -1,3 +1,5 @@
+import type { ReadingPort } from "./t3/contracts.ts";
+
 // The contract between the three layers of the chat plugin. Read plugin/DESIGN.md first.
 //
 //   agent/  speaks ACP to a bridge process and emits ChatEvents      (no DOM, no Zotero)
@@ -20,6 +22,10 @@ export interface ZoteroRef {
   pageLabel?: string;
   annotationKey?: string;
   collectionKey?: string;
+  /** Selected/quoted text to flash on the target page when no annotationKey exists. */
+  quote?: string;
+  /** Normalized [x, y, w, h] from top-left (0..1) to flash a figure/crop region on the target page. */
+  rect?: readonly [number, number, number, number];
 }
 
 /** A small card of context attached to the next message. */
@@ -44,7 +50,13 @@ export interface ContextChip {
 }
 
 /** What a transcript keeps of a chip (no image bytes). */
-export type ChipSummary = Pick<ContextChip, "id" | "kind" | "label" | "ref"> & { text?: string };
+export type ChipSummary = Pick<ContextChip, "id" | "kind" | "label" | "ref"> & {
+  text?: string;
+  /** Claimed T3 attachment ID when this chip represents an uploaded/T3-sent image. */
+  attachmentId?: string;
+  /** Image slot index within its sent message (for local cache lookup). */
+  slot?: number;
+};
 
 // ───────────────────────────── Transcript events ─────────────────────────────
 
@@ -311,6 +323,8 @@ export interface PanelSettings {
   attachSelection: boolean;
   /** A selected area is attached as an image (costs tokens, and sends the picture to the agent's provider). */
   attachAreas: boolean;
+  /** In T3 reading mode, automatically pull live PDF text selections and highlights/areas into composer context (default false — drag or click Add to chat instead). */
+  t3AutoAttach?: boolean;
 
   // How the chat behaves.
   /** true: Enter sends, Shift+Enter is a newline. false: Cmd/Ctrl+Enter sends. */
@@ -387,6 +401,7 @@ export interface DoctorCheck {
 
 /** What `ui/` needs from the outside world. Implemented by zotero/host.ts; ui/ ships a fake for preview and tests. */
 export interface PanelHost {
+  t3?: ReadingPort;
   runtime: AgentRuntime;
   skills: SkillHost;
 

@@ -1,6 +1,9 @@
 // "Is everything the chat needs in place?" Each check says what is wrong and, where we can, fixes it.
 import type { AgentRuntime, DoctorCheck, PanelSettings, Spawner } from "../types.ts";
 import { BACKENDS, findBinary, forgetBinaries, isNative } from "../agent/index.ts";
+import { CLI } from "./t3-host.ts";
+import { ENV } from "../t3/client.ts";
+import { PIN } from "../t3/wire.ts";
 import { t } from "../i18n.ts";
 
 const port = () => Number(Zotero.Prefs.get("httpServer.port")) || 23119;
@@ -79,9 +82,20 @@ export function installCli(spawner: Spawner, maxMs?: number): () => AsyncIterabl
   };
 }
 
-export function createDoctor(deps: { win: any; spawner: Spawner; runtime: AgentRuntime; settings: () => PanelSettings }) {
+export function createDoctor(deps: { win: any; spawner: Spawner; runtime: AgentRuntime; settings: () => PanelSettings; trial?: { validate():Promise<void>; health():Promise<void> } }) {
   const { win, spawner, runtime } = deps;
   return async function doctor(): Promise<DoctorCheck[]> {
+    if (deps.trial) {
+      const matched = port() === PIN.port;
+      const cli = matched && await deps.trial.validate().then(() => true, () => false);
+      const ok = matched && await deps.trial.health().then(() => true, () => false);
+      const api = matched && await httpStatus(spawner,ENV,"/api/users/0/items?limit=1",["Zotero-API-Version: 3"]) === 200;
+      return [
+        {id:"zotero-api",ok:api,label:PIN.profile === "trial" ? "Zotero Agent Trial · 23217" : `Zotero Local API · ${PIN.port}`},
+        {id:"cli",ok:cli,label:PIN.profile === "trial" ? "Trial CLI" : "Read-only Zotero CLI",detail:CLI},
+        {id:"backend",ok,label:"T3 loopback · Literature"},
+      ];
+    }
     forgetBinaries(spawner); // a check is the moment to look again: something may have been installed, moved or removed
     const checks: DoctorCheck[] = [];
     const env = await spawner.baseEnv();

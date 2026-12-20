@@ -1,6 +1,7 @@
 // The pieces inside one assistant message: text, thinking, tool steps, plan, permission. Each is a small view
 // with `update(seg, ctx)`, patched in place as events arrive.
 import type { NoteRequest, PermissionOption, SavedNote, ToolKind, ZoteroRef } from "../types.ts";
+import type { Answer, RequestCard } from "../t3/contracts.ts";
 import type { AssistantMessage, Block, PlanEntry } from "./transcript.ts";
 import { MdView, pretty } from "./mdview.ts";
 import { h, icon, setKids, unwrapTicks } from "./dom.ts";
@@ -8,6 +9,7 @@ import { stepTitle } from "./steptitle.ts";
 import type { IconName } from "./dom.ts";
 import { language, t } from "../i18n.ts";
 import type { Key } from "../i18n.ts";
+import { T3RequestCardView } from "./t3-cards.ts";
 
 export interface MsgActions {
   open(target: string | ZoteroRef): void;
@@ -33,18 +35,29 @@ type Seg =
   | { kind: "thought"; block: Of<"thought"> }
   | { kind: "steps"; blocks: Of<"tool">[] }
   | { kind: "plan"; block: Of<"plan"> }
-  | { kind: "perm"; block: Of<"permission"> };
+  | { kind: "perm"; block: Of<"permission"> }
+  | { kind: "t3req"; block: Of<"tool"> | Of<"permission">; card: RequestCard };
 
 /** Blocks to segments: consecutive tool calls become one group. */
-export function toSegs(blocks: readonly Block[], showThinking = true): Seg[] {
+export function toSegs(blocks: readonly Block[], showThinking = true, requestForBlock?: (blockId: string) => RequestCard | undefined): Seg[] {
   const out: Seg[] = [];
   for (const b of blocks) {
     switch (b.type) {
       case "text": out.push({ kind: "text", block: b }); break;
       case "thought": if (showThinking) out.push({ kind: "thought", block: b }); break;
       case "plan": out.push({ kind: "plan", block: b }); break;
-      case "permission": out.push({ kind: "perm", block: b }); break;
+      case "permission": {
+        const card = requestForBlock?.(b.id);
+        if (card) out.push({ kind: "t3req", block: b, card });
+        else out.push({ kind: "perm", block: b });
+        break;
+      }
       case "tool": {
+        const card = requestForBlock?.(b.id);
+        if (card) {
+          out.push({ kind: "t3req", block: b, card });
+          break;
+        }
         const last = out[out.length - 1];
         if (last && last.kind === "steps") last.blocks.push(b);
         else out.push({ kind: "steps", blocks: [b] });
@@ -52,6 +65,22 @@ export function toSegs(blocks: readonly Block[], showThinking = true): Seg[] {
     }
   }
   return out;
+}
+
+export function t3ReqSeg(
+  card: RequestCard,
+  respond: (requestId: string, answer: Answer) => void,
+  announce: (s: string) => void,
+  openT3?: () => void,
+): SegView {
+  const view = new T3RequestCardView(card, respond, announce, openT3);
+  return {
+    kind: "t3req",
+    el: view.el,
+    update(s) {
+      if (s.kind === "t3req") view.update(s.card);
+    },
+  };
 }
 
 export interface Ctx { msg: AssistantMessage; live: boolean; expandTools: boolean; actions: MsgActions; announce(s: string): void }

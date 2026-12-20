@@ -1,0 +1,762 @@
+// Node-only child. Never forward CLI stderr, credentials, raw configuration or RPC failures.
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { once } from "node:events";
+import { readFileSync, lstatSync, realpathSync } from "node:fs";
+import { codeFences, contextFits, sameTarget, DATA, HOME, MAX_LINE, PIN, T3_BIN, check, encode, fault, offline, request, uuid } from "./wire.ts";
+import type { Args, Attachment, Fault, MessageContext, Reply, Request } from "./wire.ts";
+import { requestCard, response } from "./requests.ts";
+import type { Answer, ProviderChoice, Target } from "./contracts.ts";
+
+const run = promisify(execFile);
+const cli = async (...args: string[]) => {
+  const result = run(T3_BIN, ["auth", "session", ...args], { encoding: "utf8", timeout: 12000 });
+  result.child.stdin?.end();
+  return (await result).stdout;
+};
+const leases = new Map<string, number>();
+const issuing = new Set<ReturnType<typeof issue>>();
+const revoking = new Map<string, Promise<void>>();
+function revoke(id: string) {
+  const pending = revoking.get(id);
+  if (pending) return pending;
+  const work = release(id).finally(() => revoking.delete(id));
+  revoking.set(id, work);
+  return work;
+}
+async function release(id: string) {
+  try {
+    if (Date.now() < leases.get(id)!) await cli("revoke", id);
+    leases.delete(id);
+  } catch (e: any) {
+    if (/not found|expired|already revoked/i.test(String(e.stderr) + String(e.stdout))) {
+      leases.delete(id);
+      return;
+    }
+    process.stderr.write("T3 session revocation failed\n");
+  }
+}
+async function issue(): Promise<{ sessionId: string; token: string }> {
+  const session = JSON.parse(
+    await cli(
+      "issue",
+      "--scope",
+      "orchestration:read",
+      "--scope",
+      "orchestration:operate",
+      "--ttl",
+      "1h",
+      "--label",
+      PIN.sessionLabel,
+      "--json",
+    ),
+  );
+  leases.set(session.sessionId, Date.parse(session.expiresAt) || Date.now() + 3600000);
+  return session;
+}
+const sanitize = (e: any): Fault => (e?.retryable !== undefined && typeof e?.code === "string" ? e : offline());
+async function write(record: Reply) {
+  if (!process.stdout.write(encode(record))) await once(process.stdout, "drain");
+}
+
+function providers(config: any): ProviderChoice[] {
+  return config.providers.map((p: any) => {
+    const reason =
+      p.unavailableReason ||
+      (!p.enabled
+        ? "Disabled"
+        : !p.installed
+          ? "Not installed"
+          : p.auth?.status !== "authenticated"
+            ? "Not signed in"
+            : p.status !== "ready" || p.availability === "unavailable"
+              ? "Not ready"
+              : p.supportedRuntimeModes && !p.supportedRuntimeModes.includes("approval-required")
+                ? "Approval mode unavailable"
+                : !p.models?.some((m: any) => !m.isLegacy)
+                  ? "No models"
+                  : undefined);
+    return {
+      instanceId: p.instanceId,
+      driver: p.driver,
+      label: p.displayName || p.driver,
+      available: !reason,
+      unavailableReason: reason,
+      models: (p.models ?? [])
+        .filter((m: any) => !m.isLegacy)
+        .map((m: any) => {
+          const opts = m.capabilities?.optionDescriptors?.filter((d: any) => d.type === "select") ?? [];
+          const d =
+            opts.find((o: any) => o.role === "reasoning") ??
+            opts.find((o: any) => !o.role && ["reasoningEffort", "effort", "thought_level"].includes(o.id));
+          return {
+            slug: m.slug,
+            name: m.name,
+            isDefault: m.isDefault,
+            effort: d && {
+              id: d.id,
+              choices: d.options.map(({ id, label }: any) => ({ id, label })),
+              default: d.currentValue ?? d.options.find((o: any) => o.isDefault)?.id,
+            },
+          };
+        }),
+    };
+  });
+}
+
+let origin = "",
+  token = "",
+  nextId = 0,
+  lastFrame = 0,
+  retry = 0;
+let ws: WebSocket | undefined,
+  inlineMessageContext = false,
+  ready = false,
+  started = false,
+  closing = false;
+let renewal: ReturnType<typeof setTimeout>, reconnect: ReturnType<typeof setTimeout>;
+// Only server-projected metadata can authorize a signed URL. Never trust a caller's file name or MIME.
+const verified = new Map<string, Map<string, Attachment>>();
+function inThread(threadId: string, record: any) {
+  return record && (record.threadId == null || record.threadId === threadId) &&
+    (record.sourceThreadId == null || record.sourceThreadId === threadId);
+}
+function indexAttachments(threadId: string, record: any) {
+  const images = verified.get(threadId);
+  if (!images || !inThread(threadId, record) || !Array.isArray(record.attachments)) return;
+  for (const a of record.attachments) if (a?.type === "image" && typeof a.id === "string") images.set(a.id, a);
+}
+function indexImages(threadId: string, page: any) {
+  for (const m of page.messages ?? []) indexAttachments(threadId, m);
+  for (const r of page.visibleTurnItems ?? page.items ?? [])
+    if (r.sourceThreadId === threadId) indexAttachments(threadId, r.item);
+}
+function indexEvent(threadId: string, event: any) {
+  const { type, payload } = event;
+  if (!inThread(threadId, event) || !inThread(threadId, payload)) return;
+  if (type === "thread.message-sent" || type === "message.created" || type === "message.updated")
+    indexAttachments(threadId, payload.message?.attachments ? payload.message : payload);
+  else if (/^(?:thread\.)?turn-item(?:[.-]|$)/.test(type))
+    indexAttachments(threadId, payload.item ?? payload.turnItem ?? payload);
+}
+const calls = new Map<string, { socket: WebSocket; resolve(value: any): void; reject(e: Fault): void }>();
+type Sub = { id: string; threadId: string; cursor: number; deltas: boolean; rpcId?: string };
+const subs = new Map<string, Sub>();
+const streams = new Map<string, Sub>();
+
+async function http(path: string, publicRead = false, bearer = token) {
+  const response = await fetch(origin + path, {
+    method: path === "/api/auth/websocket-ticket/rpc" ? "POST" : "GET",
+    redirect: "error",
+    signal: AbortSignal.timeout(12000),
+    headers: publicRead ? {} : { Authorization: "Bearer " + bearer, "x-t3-orchestration-protocol": "2" },
+  });
+  if (response.status === 404) throw fault("missing", "T3 resource missing");
+  if (!response.ok) throw offline();
+  return response.json();
+}
+function verifyEnvironment(env: any) {
+  check(env.environmentId === PIN.environmentId);
+  if (env.orchestrationProtocolVersion !== 2 || !/^0\.1\.\d+$/.test(env.serverVersion))
+    throw fault("unsupported", "T3 version not validated for Zotero Agent");
+}
+function verifySnapshot(threadId: string, snapshot: any) {
+  const t = snapshot.projection.thread;
+  if (t.id !== threadId || t.projectId !== PIN.projectId || t.deletedAt) {
+    verified.delete(threadId);
+    throw fault("conflict", "Thread is outside Literature or deleted");
+  }
+  if (!verified.has(threadId)) verified.set(threadId, new Map());
+  indexImages(threadId, snapshot.projection);
+  return snapshot;
+}
+const base = (threadId: string) => "/api/orchestration/threads/" + uuid(threadId);
+async function snapshot(threadId: string, paged = false) {
+  const path = base(threadId) + "/bounded" + (paged ? "?deferWork=1&deferTurns=1&pruneOffWindowMessages=1" : "");
+  return verifySnapshot(threadId, await http(path));
+}
+
+function send(data: object, socket = ws) {
+  if (socket?.readyState !== WebSocket.OPEN) throw offline();
+  socket.send(JSON.stringify(data));
+}
+async function rpc(tag: string, payload: Args, socket = ws): Promise<any> {
+  if (!socket) throw offline();
+  const id = String(++nextId);
+  return new Promise((resolve, reject) => {
+    send({ _tag: "Request", id, tag, payload, headers: [] }, socket);
+    const timer = setTimeout(() => {
+      calls.delete(id);
+      reject(offline());
+    }, 20000);
+    calls.set(id, {
+      socket,
+      resolve: (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      reject: (e) => {
+        clearTimeout(timer);
+        reject(e);
+      },
+    });
+  });
+}
+function subscribe(s: Sub, socket = ws) {
+  const id = String(++nextId);
+  send(
+    {
+      _tag: "Request",
+      id,
+      tag: "orchestration.subscribeThread",
+      headers: [],
+      payload: {
+        threadId: s.threadId,
+        afterSequence: s.cursor,
+        requestCompletionMarker: true,
+        acceptBoundedSnapshot: true,
+        acceptTextDeltas: s.deltas,
+      },
+    },
+    socket,
+  );
+  s.rpcId = id;
+  if (socket === ws) register(s);
+}
+function register(s: Sub) {
+  streams.set(s.rpcId!, s);
+  subs.set(s.id, s);
+}
+async function end(s: Sub, error?: Fault) {
+  if (s.rpcId) streams.delete(s.rpcId);
+  subs.delete(s.id);
+  await write({ v: 1, event: "end", subscriptionId: s.id, error });
+}
+
+async function frame(socket: WebSocket, raw: string) {
+  const f = JSON.parse(raw);
+  if (f._tag === "Pong") return;
+  if (f._tag === "Ping") return send({ _tag: "Pong" }, socket);
+  const id = f.requestId,
+    s = socket === ws ? streams.get(id) : undefined;
+  const c = calls.get(id);
+  if (c && c.socket !== socket) return;
+  if (f._tag !== "Chunk" && f._tag !== "Exit") {
+    if (s) return end(s, offline());
+    calls.delete(id);
+    c?.reject(offline());
+    return;
+  }
+  if (f._tag === "Exit") {
+    if (s) return end(s, f.exit._tag === "Success" ? undefined : offline());
+    calls.delete(id);
+    if (f.exit._tag === "Success") c?.resolve(f.exit.value);
+    else c?.reject(f.exit.cause?.some((part: any) => part._tag === "Fail") ? fault("conflict", "T3 rejected the request") : offline());
+    return;
+  }
+  check(f._tag === "Chunk" && Array.isArray(f.values) && f.values.length);
+  if (!s) return; // already interrupted
+  try {
+    let cursor = s.cursor;
+    for (const v of f.values) {
+      if (v.kind === "snapshot") cursor = verifySnapshot(s.threadId, v).snapshotSequence;
+      else if (v.kind === "event") {
+        check(v.event.threadId === s.threadId && Number.isSafeInteger(v.sequence));
+        indexEvent(s.threadId, v.event);
+        cursor = Math.max(cursor, v.sequence);
+      } else if (v.kind === "text-delta") {
+        check(s.deltas && Number.isSafeInteger(v.sequence));
+        cursor = Math.max(cursor, v.sequence);
+      } else check(v.kind === "synchronized");
+    }
+    await write({ v: 1, event: "chunk", subscriptionId: s.id, values: f.values });
+    if (socket === ws && streams.has(id)) {
+      s.cursor = cursor;
+      send({ _tag: "Ack", requestId: id });
+    }
+  } catch (e) {
+    if (socket === ws) {
+      send({ _tag: "Interrupt", requestId: id });
+      await end(s, sanitize(e));
+    }
+  }
+}
+
+function disconnect() {
+  ready = false;
+  clearTimeout(renewal);
+  clearTimeout(reconnect);
+  const socket = ws;
+  ws = undefined;
+  socket?.close();
+  for (const call of calls.values()) call.reject(offline());
+  calls.clear();
+  streams.clear();
+  verified.clear();
+  token = "";
+}
+function schedule() {
+  if (closing) return;
+  disconnect();
+  const delay = Math.min(30000, 250 * 2 ** Math.min(retry++, 7) * (1 + Math.random()));
+  void write({ v: 1, event: "link", state: "retrying", retryAt: Date.now() + delay });
+  reconnect = setTimeout(() => {
+    void connect().catch(schedule);
+  }, delay);
+}
+function rotate(socket: WebSocket, delay = 2880000) {
+  renewal = setTimeout(() => {
+    void connect(socket).catch(() => {
+      if (!closing && socket === ws) rotate(socket, 30000);
+    });
+  }, delay);
+}
+
+// Keep the current connection usable through ticket creation, config checks and subscription setup.
+// IDs are process-wide. Late unary replies can finish on the retired socket, but its chunks are ignored.
+async function connect(previous?: WebSocket) {
+  const runtime = JSON.parse(readFileSync(HOME + "/.t3/userdata/server-runtime.json", "utf8"));
+  check(
+    runtime.host === "127.0.0.1" &&
+      Number.isInteger(runtime.port) &&
+      runtime.port > 0 &&
+      runtime.port <= 65535 &&
+      runtime.origin === "http://127.0.0.1:" + runtime.port &&
+      (!previous || origin === runtime.origin),
+  );
+  origin = runtime.origin;
+  const advertised = await http("/.well-known/t3/environment", true);
+  verifyEnvironment(advertised);
+  if (closing || ws !== previous) throw offline();
+  const pending = issue();
+  issuing.add(pending);
+  const session = await pending.finally(() => issuing.delete(pending));
+  if (closing) throw offline(); // shutdown owns all leases, including late CLI results
+  if (ws !== previous) {
+    await revoke(session.sessionId);
+    throw offline();
+  }
+  let candidate: WebSocket | undefined;
+  try {
+    const projects = await http("/api/projects", false, session.token);
+    check(
+      projects.projects.some(
+        (p: any) => p.id === PIN.projectId && p.workspaceRoot === PIN.workspaceRoot && !p.archivedAt && !p.deletedAt,
+      ),
+    );
+    const { ticket } = await http("/api/auth/websocket-ticket/rpc", false, session.token);
+    if (closing || ws !== previous) throw offline();
+    const socket = (candidate = new WebSocket(
+      origin.replace(/^http:/, "ws:") + "/ws?orchestrationProtocol=2&wsTicket=" + encodeURIComponent(ticket),
+    ));
+    let frames = Promise.resolve();
+    socket.onmessage = (e) => {
+      if (socket === ws) lastFrame = Date.now();
+      frames = frames.then(() => frame(socket, e.data)).catch(() => socket.close());
+    };
+    socket.onclose = () => {
+      if (socket === ws && ready) schedule();
+      else
+        for (const [id, c] of calls)
+          if (c.socket === socket) {
+            calls.delete(id);
+            c.reject(offline());
+          }
+    };
+    await once(socket, "open", { signal: AbortSignal.timeout(10000) });
+    const { environment } = await rpc("server.getConfig", {}, socket);
+    verifyEnvironment(environment);
+    if (!previous)
+      for (const s of subs.values()) {
+        try {
+          verifySnapshot(s.threadId, await http(base(s.threadId) + "/bounded", false, session.token));
+        } catch (e: any) {
+          if (e.code !== "missing" && e.code !== "conflict") throw e;
+          await end(s, e);
+        }
+      }
+    if (closing || ws !== previous || socket.readyState !== WebSocket.OPEN) throw offline();
+    // No await between capturing the applied cursors and cutover.
+    const replacements = Array.from(subs.values(), (s) => ({ ...s }));
+    for (const s of replacements) subscribe(s, socket);
+    streams.clear();
+    for (const s of replacements) register(s);
+    ws = socket;
+    token = session.token;
+    const previousContext = inlineMessageContext;
+    inlineMessageContext = (advertised.capabilities?.inlineMessageContext ?? advertised.inlineMessageContext) === true;
+    lastFrame = Date.now();
+    ready = true;
+    retry = 0;
+    rotate(socket);
+    if (!previous || previousContext !== inlineMessageContext)
+      await write({ v: 1, event: "link", state: "up", inlineMessageContext });
+    const retired = [...leases.keys()].filter((id) => id !== session.sessionId);
+    const retire = () => {
+      if (previous && [...calls.values()].some((c) => c.socket === previous)) {
+        setTimeout(retire, 100);
+        return;
+      }
+      previous?.close();
+      for (const id of retired) if (leases.has(id)) void revoke(id);
+    };
+    retire();
+    return environment.serverVersion;
+  } catch (e) {
+    candidate?.close();
+    if (!closing && leases.has(session.sessionId)) await revoke(session.sessionId);
+    throw e;
+  }
+}
+setInterval(() => {
+  if (!ready) return;
+  if (Date.now() - lastFrame > 15000 || ws?.readyState !== WebSocket.OPEN) schedule();
+  else send({ _tag: "Ping" });
+}, 5000).unref();
+
+const uploads = new Map<string, Attachment>();
+const safeName = (x: unknown): x is string =>
+  typeof x === "string" && x.length > 0 && x.length <= 255 && !/[/\\\0\r\n]/.test(x) && x !== "." && x !== "..";
+async function discard(id: unknown) {
+  check(typeof id === "string" && uploads.has(id));
+  await rpc("attachments.delete", { attachmentId: id });
+  uploads.delete(id);
+  return {};
+}
+async function upload({ file, type, name, mimeType }: Args) {
+  check(
+    safeName(file) &&
+      safeName(name) &&
+      (type === "image" || type === "file") &&
+      typeof mimeType === "string" &&
+      /^[\w.+-]+\/[\w.+-]+$/.test(mimeType) &&
+      mimeType.length <= 100,
+  );
+  if (type === "image") check(/^image\/(png|gif|jpeg|webp)$/.test(mimeType));
+  const path = PIN.pendingDir + "/" + file;
+  check(realpathSync(path) === path);
+  const stat = lstatSync(path);
+  check(stat.isFile() && stat.size > 0 && stat.size <= (type === "image" ? 10 : 50) * 1024 * 1024);
+  const bytes = readFileSync(path);
+  check(bytes.length === stat.size);
+  const data = { type, name, mimeType, sizeBytes: bytes.length } as const;
+  const { attachmentId: id, relativeUrl } = await rpc("attachments.createUploadUrl", data);
+  check(typeof id === "string" && /^[\w-]{1,128}$/.test(id));
+  const attachment = { ...data, id };
+  uploads.set(id, attachment);
+  try {
+    check(
+      typeof relativeUrl === "string" && /^\/api\/attachments\/upload\/[\w.-]+$/.test(relativeUrl) && !/\/\.{1,2}$/.test(relativeUrl),
+    );
+    const url = new URL(relativeUrl, origin);
+    check(url.origin === origin && url.pathname === relativeUrl);
+    const result = await fetch(url.href, {
+      method: "POST",
+      body: bytes,
+      headers: { "Content-Type": mimeType },
+      redirect: "error",
+      signal: AbortSignal.timeout(20000),
+    });
+    if (result.status !== 204) throw offline();
+    return attachment;
+  } catch (e) {
+    await discard(id).catch(() => {});
+    throw e;
+  }
+}
+// Only recover pending IDs journaled by this profile. Never permit deletion of claimed thread files.
+function recoverUploads(ids: Set<string>) {
+  const path = DATA + "/t3-papers.json";
+  check(realpathSync(path) === path);
+  const index = JSON.parse(readFileSync(path, "utf8"));
+  check(index.profile === PIN.profile && index.projectId === PIN.projectId && index.environmentId === PIN.environmentId);
+  for (const paper of Object.values(index.papers) as any[]) {
+    const p = paper.pending?.payload;
+    for (const a of p?.initialMessage?.attachments ?? p?.attachments ?? []) if (ids.has(a.id)) uploads.set(a.id, a);
+  }
+}
+function validateContext(text: string, context: MessageContext) {
+  check(inlineMessageContext && context?.version === 1 && Array.isArray(context.records) && context.records.length <= 50);
+  const refs = new Set<string>();
+  function collect(part: string) {
+    for (const m of part.matchAll(/\[[^\[\]\r\n]+\]\(t3-context:\/\/v1\/zotero\/([\w-]+)\)/g)) refs.add(m[1]!);
+  }
+  let start = 0;
+  for (const fence of codeFences(text)) {
+    collect(text.slice(start, fence.start));
+    start = fence.end;
+  }
+  collect(text.slice(start));
+  for (const r of context.records) {
+    check(r?.version === 1 && r.kind === "zotero" && typeof r.label === "string" && refs.delete(r.contextId));
+    check(r.payload && typeof r.payload === "object" && !Array.isArray(r.payload));
+    check(contextFits(r.payload));
+  }
+  return context;
+}
+function message(m: any) {
+  check(
+    typeof m?.text === "string" &&
+      m.text.trim() &&
+      m.text.length <= 120000 &&
+      Array.isArray(m.attachments) &&
+      m.attachments.length <= 100,
+  );
+  const missing = new Set<string>(m.attachments.map((a: Attachment) => a.id).filter((id: string) => !uploads.has(id)));
+  if (missing.size) recoverUploads(missing);
+  let total = 0;
+  const attachments = m.attachments.map((a: Attachment) => {
+    const owned = uploads.get(a.id);
+    check(owned && owned.type === a.type && owned.name === a.name && owned.sizeBytes === a.sizeBytes && owned.mimeType === a.mimeType);
+    if (a.type === "image") total += a.sizeBytes;
+    check(total <= 80 * 1024 * 1024);
+    return owned;
+  });
+  return {
+    messageId: uuid(m.messageId), text: m.text, attachments,
+    ...(m.context === undefined ? {} : { context: validateContext(m.text, m.context) }),
+  };
+}
+async function selection(t: Target) {
+  const p = (await config()).find((p) => p.available && p.instanceId === t?.instanceId);
+  const m = p?.models.find((m) => m.slug === t.model);
+  check(p && m);
+  if (t.options?.length) {
+    const o = t.options[0]!;
+    check(t.options.length === 1 && m.effort?.id === o.id && m.effort.choices.some((c) => c.id === o.value));
+    return { instanceId: p.instanceId, model: m.slug, options: [{ id: o.id, value: o.value }] };
+  }
+  return { instanceId: p.instanceId, model: m.slug };
+}
+async function config() {
+  const c = await rpc("server.getConfig", {});
+  verifyEnvironment(c.environment);
+  return providers(c);
+}
+const assetLimit = 15 * 1024 * 1024;
+const imageType = /^image\/(png|jpeg|webp)$/;
+async function asset(threadId: string, { attachmentId, fileName, mimeType }: Args) {
+  check(typeof attachmentId === "string" && safeName(fileName) && typeof mimeType === "string" && imageType.test(mimeType));
+  if (!verified.get(threadId)?.has(attachmentId)) await snapshot(threadId);
+  const file = verified.get(threadId)?.get(attachmentId);
+  if (!file) throw fault("missing", "T3 image unavailable");
+  check(file.name === fileName && file.mimeType === mimeType && file.sizeBytes <= assetLimit);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const { relativeUrl } = await rpc("assets.createUrl", {
+      resource: { _tag: "attachment", attachmentId, fileName, mimeType, disposition: "inline" },
+    });
+    check(typeof relativeUrl === "string" && relativeUrl.startsWith("/api/assets/"));
+    const url = new URL(relativeUrl, origin);
+    check(url.origin === origin && url.pathname.startsWith("/api/assets/"));
+    const res = await fetch(url.href, { redirect: "error", signal: AbortSignal.timeout(15000) });
+    if (!res.ok) {
+      await res.body?.cancel();
+      if (res.status !== 404) throw offline();
+      continue;
+    }
+    const mime = res.headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase();
+    if (!mime || !imageType.test(mime) || mime !== mimeType || Number(res.headers.get("Content-Length")) > assetLimit) {
+      await res.body?.cancel();
+      throw fault("invalid", "Invalid T3 image");
+    }
+    check(res.body);
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > assetLimit) {
+        await reader.cancel();
+        throw fault("too_large", "T3 image exceeds 15 MiB");
+      }
+      chunks.push(value);
+    }
+    check(size > 0);
+    return { mime, data: Buffer.concat(chunks, size).toString("base64") };
+  }
+  throw fault("missing", "T3 image unavailable");
+}
+async function operate({ op, id, args: a }: Request) {
+  if (op === "hello") {
+    check(!started && Object.entries(PIN).every(([k, v]) => a[k] === v));
+    started = true;
+    return { serverVersion: await connect(), protocol: 2, inlineMessageContext };
+  }
+  if (op === "unsubscribe") {
+    const s = subs.get(String(a.subscriptionId));
+    if (s) {
+      if (s.rpcId && streams.has(s.rpcId)) send({ _tag: "Interrupt", requestId: s.rpcId });
+      await end(s);
+    }
+    return {};
+  }
+  if (!ready) {
+    throw offline();
+  }
+  if (op === "config") return config();
+  if (op === "upload") return upload(a);
+  if (op === "discard") {
+    check(typeof a.attachmentId === "string");
+    if (!uploads.has(a.attachmentId)) recoverUploads(new Set([a.attachmentId]));
+    return discard(a.attachmentId);
+  }
+  const threadId = uuid(a.threadId);
+  if (op === "snapshot") return snapshot(threadId, a.paged === true);
+  if (op === "launch") {
+    check(a.projectId === PIN.projectId && typeof a.title === "string");
+    // A repeated launch may address an existing thread. Check its owner before presenting a receipt.
+    const existing = await snapshot(threadId).catch((e) => {
+      if (e.code !== "missing") throw e;
+    });
+    check(!existing?.projection.thread.archivedAt);
+    const modelSelection = await selection(a.modelSelection as Target);
+    const initialMessage = message(a.initialMessage);
+    const result = await rpc("orchestration.launchThread", {
+      commandId: uuid(a.commandId),
+      threadId,
+      projectId: PIN.projectId,
+      title: a.title,
+      generateTitle: false,
+      modelSelection,
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      workspaceStrategy: { type: "root" },
+      initialMessage,
+    });
+    check(result.threadId === threadId);
+    verifySnapshot(threadId, result);
+    for (const a of initialMessage.attachments) uploads.delete(a.id);
+    return result;
+  }
+  if (op === "asset") return asset(threadId, a);
+  if (!verified.has(threadId)) await snapshot(threadId);
+  if (op === "history") {
+    check(typeof a.cursor === "string" && a.cursor);
+    const page = await http(base(threadId) + "/history?cursor=" + encodeURIComponent(a.cursor));
+    indexImages(threadId, page);
+    return page;
+  }
+  if (op === "detail") {
+    check(typeof a.itemId === "string" && a.itemId);
+    return rpc("orchestration.getTurnItem", { threadId, itemId: a.itemId });
+  }
+  if (op === "subscribe") {
+    check(Number.isSafeInteger(a.afterSequence) && Number(a.afterSequence) >= 0 && !subs.has(id));
+    subscribe({ id, threadId, cursor: Number(a.afterSequence), deltas: a.acceptTextDeltas !== false });
+    return { subscriptionId: id };
+  }
+  check(op === "dispatch");
+  const { type } = a,
+    common = { type, threadId, commandId: uuid(a.commandId) };
+  let command: Args;
+  if (type === "message.dispatch") {
+    const p = (await snapshot(threadId)).projection;
+    check(!p.thread.archivedAt);
+    const selected = p.thread.modelSelection;
+    if (a.expected && !sameTarget(a.expected as Target, selected)) throw fault("conflict", "Selection changed in T3");
+    check(
+      (await config()).some(
+        (choice) =>
+          choice.available && choice.instanceId === selected.instanceId && choice.models.some((m) => m.slug === selected.model),
+      ),
+    );
+    command = { ...common, ...message(a), createdBy: "user", creationSource: "web", dispatchMode: { type: "start_immediately" } };
+  } else if (type === "thread.model-selection.set") {
+    const modelSelection = await selection(a.modelSelection as Target);
+    const p = (await snapshot(threadId)).projection;
+    if (
+      p.thread.archivedAt ||
+      (a.expected && !sameTarget(a.expected as Target, p.thread.modelSelection)) ||
+      p.runs.some((r: any) => ["queued", "preparing", "starting", "running", "waiting"].includes(r.status))
+    )
+      throw fault("conflict", "Thread changed in T3");
+    command = { ...common, modelSelection };
+  } else if (type === "runtime-request.respond" || type === "thread.user-input.dismiss") {
+    const p = (await snapshot(threadId)).projection;
+    const row = p.visibleTurnItems.find(
+      (r: any) =>
+        r.sourceThreadId === threadId &&
+        r.item.requestId === a.requestId &&
+        ["approval_request", "user_input_request"].includes(r.item.type),
+    );
+    if (!row || p.thread.archivedAt) throw fault("conflict", "Request changed in T3");
+    const value = type === "thread.user-input.dismiss" ? { dismiss: true as const } : (a as unknown as Answer);
+    command = { ...common, ...response(requestCard(p, row, ""), value) };
+  } else if (type === "run.interrupt" || type === "queued-run.cancel") {
+    // Run IDs are opaque (for example run:thread:<T>:ordinal:3). Keep Stop scoped to a live run of T.
+    const run = (await snapshot(threadId)).projection.runs.find((r: any) => r.id === a.runId);
+    check(
+      run &&
+        (type === "queued-run.cancel"
+          ? run.status === "queued"
+          : ["preparing", "starting", "running", "waiting"].includes(run.status)),
+    );
+    command =
+      type === "run.interrupt"
+        ? { ...common, runId: run.id, reason: "Reader stopped this run", holdQueue: true }
+        : { ...common, runId: run.id };
+  } else throw fault("unsupported", "Unsupported T3 command");
+  const result = await rpc("orchestration.dispatchCommand", command);
+  if (type === "message.dispatch") for (const a of command.attachments as Attachment[]) uploads.delete(a.id);
+  return result;
+}
+
+let shutdownWork: Promise<void> | undefined;
+function shutdown() {
+  return (shutdownWork ??= (async () => {
+    closing = true;
+    disconnect();
+    await Promise.allSettled(issuing);
+    await Promise.all(Array.from(leases.keys(), revoke));
+  })());
+}
+async function handle(line: string) {
+  let r: Request;
+  try {
+    r = request(line);
+  } catch {
+    await shutdown();
+    process.exit(1);
+  }
+  try {
+    if (r.op === "close") {
+      await shutdown();
+      await write({ v: 1, id: r.id, ok: true, result: {} });
+      process.exit(leases.size ? 1 : 0);
+    }
+    const result = await operate(r);
+    await write({ v: 1, id: r.id, ok: true, result });
+  } catch (e) {
+    await write({ v: 1, id: r.id, ok: false, error: sanitize(e) });
+  }
+}
+async function stop() {
+  await shutdown();
+  process.exit(leases.size ? 1 : 0);
+}
+process.on("SIGTERM", stop).on("SIGINT", stop);
+process.stdout.on("error", stop);
+process.on("uncaughtException", stop).on("unhandledRejection", stop);
+async function main() {
+  let parts: Buffer[] = [],
+    length = 0;
+  for await (const chunk of process.stdin) {
+    let start = 0;
+    while (start < chunk.length) {
+      const end = chunk.indexOf(10, start);
+      const part = chunk.subarray(start, end < 0 ? undefined : end);
+      length += part.length;
+      if (length >= MAX_LINE) return stop();
+      parts.push(part);
+      if (end < 0) break;
+      void handle(Buffer.concat(parts).toString("utf8"));
+      parts = [];
+      length = 0;
+      start = end + 1;
+    }
+  }
+  await stop();
+}
+void main();

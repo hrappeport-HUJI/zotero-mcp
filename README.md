@@ -40,6 +40,8 @@
 
 **Zotero MCP** connects your [Zotero](https://www.zotero.org/) research library with [ChatGPT](https://openai.com), [Claude](https://www.anthropic.com/claude), and other AI assistants (e.g., [Cherry Studio](https://cherry-ai.com/), [Chorus](https://chorus.sh), [Cursor](https://www.cursor.com/)) via the [Model Context Protocol](https://modelcontextprotocol.io/introduction). Search your library, read and annotate papers, add and organize items, and find research by meaning.
 
+> **Fork notice:** This fork ([hrappeport-HUJI/zotero-mcp](https://github.com/hrappeport-HUJI/zotero-mcp)) adds a **T3 Code** reading workspace to Zotero Agent (multi-provider handoffs, hidden paper context, inline `za-marks` proposals, on-PDF figure highlight/drag, and 8-handle adjustable cropping). See **[docs/t3-setup.md](docs/t3-setup.md)** to configure and build your own copy.
+
 > **AI agents:** read [docs/for-agents.md](https://github.com/54yyyu/zotero-mcp/blob/main/docs/for-agents.md) first. It covers which route to use, setup, and the commands in one place.
 
 ## Three ways in

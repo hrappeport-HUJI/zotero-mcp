@@ -49,6 +49,17 @@ test("no match, or a quote too short to be specific, is null", () => {
   assert.equal(findQuote([], "anything at all that is long enough"), null);
 });
 
+test("only an explicit lower minimum matches short selections, and still counts folded characters", () => {
+  const chars = page(["Inception layer and ResNet"]);
+  for (const quote of ["Inception layer", "ResNet"]) {
+    assert.equal(findQuote(chars, quote), null);
+    assert.equal(findQuote(chars, quote, true), null);
+    assert.equal(text(chars, findQuote(chars, quote, false, 3)!), quote.replace(" ", ""));
+  }
+  assert.equal(findQuote(chars, "I-n", false, 3), null);
+  assert.deepEqual(findQuote(chars, "I-n-c", false, 3), [0, 2]);
+});
+
 test("ignorable chars are skipped", () => {
   const chars = page(["abc defghij klmnop qrstu"]);
   chars.splice(3, 0, { c: "Z", rect: [0, 0, 1, 1], ignorable: true });

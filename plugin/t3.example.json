@@ -1,0 +1,12 @@
+{
+  "home": "/Users/yourname",
+  "profileDir": "/Users/yourname/Library/Application Support/Zotero/Profiles/xxxxxxxx.default",
+  "dataDir": "/Users/yourname/Zotero",
+  "port": 23119,
+  "projectId": "00000000-0000-4000-8000-000000000001",
+  "environmentId": "00000000-0000-4000-8000-000000000002",
+  "workspaceRoot": "/Users/yourname/Research/Literature",
+  "nodePath": "/path/to/node",
+  "t3Bin": "/Users/yourname/.t3/bin/t3",
+  "zoteroCliBin": "/Users/yourname/.local/bin/zotero-cli"
+}

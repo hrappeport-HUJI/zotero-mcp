@@ -3,3 +3,4 @@ dist/
 *.xpi
 .dev/
 .dev*/
+t3.local.json

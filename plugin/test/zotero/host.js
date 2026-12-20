@@ -156,7 +156,7 @@ async function main(ctx) {
   check(dAnn.length === 3, "three annotation chips: " + JSON.stringify(dAnn.map((c) => c.kind)));
   check(dAnn[0].kind === "annotation" && dAnn[0].text === "the gap is almost unchanged" && dAnn[0].ref.annotationKey === savedAnn.key && dAnn[0].pinned && !dAnn[0].auto, "saved highlight chip carries its text and key");
   check(dAnn[1].kind === "area" && dAnn[1].image && dAnn[1].image.data.length > 200 && dAnn[1].pinned, "dropped area carries its rendered PNG");
-  check(dAnn[2].kind === "annotation" && dAnn[2].text === "dragged selection" && dAnn[2].ref.pageLabel === "3", "an unsaved selection still becomes a chip from the drag data");
+  check(dAnn[2].kind === "selection" && dAnn[2].text === "dragged selection" && dAnn[2].ref.pageLabel === "3", "an unsaved selection still becomes a chip from the drag data");
   check((await host.dropChips(dt({ "text/plain": "hello" }))).length === 0, "anything else drops nothing");
   check((await host.dropChips(dt({ "zotero/annotation": "{not json" }))).length === 0, "garbled drag data is ignored");
   out.drops = "ok";

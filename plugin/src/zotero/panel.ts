@@ -1,5 +1,6 @@
 // The heavy half, loaded the first time the panel opens (panel.js): host, agent runtime and UI.
 // plugin.js, which Zotero loads at startup, only owns the container, the button and the shortcuts.
+export { waitForTrialClose, registerDiscussions } from "./t3-host.ts";
 import type { BackendId, Catalog, PanelHost } from "../types.ts";
 import { createRuntime } from "../agent/index.ts";
 import { withDefaults } from "./defaults.ts";

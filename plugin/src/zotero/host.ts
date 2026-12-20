@@ -13,6 +13,7 @@ import { openTarget } from "./open.ts";
 import { chipForHit, search } from "./search.ts";
 import { createGeckoSpawner } from "./spawn-gecko.ts";
 import { createSettingsHost } from "./settings-host.ts";
+import { createT3Host, sanitizeTrialHint } from "./t3-host.ts";
 import { t } from "../i18n.ts";
 
 export interface HostBundle {
@@ -29,10 +30,22 @@ export interface HostBundle {
 }
 
 export function createHost(opts: { id: string; version: string; win: any; dataDir: string }): HostBundle {
-  const { win, dataDir } = opts;
+  const { dataDir } = opts;
   const sh = createSettingsHost(opts);
-  const { settings, store, images, skills, chatFolder, defaultFolder } = sh;
   const spawner = createGeckoSpawner();
+  const trial = createT3Host(dataDir, spawner);
+  try {
+    return assembleHost(opts, sh, spawner, trial);
+  } catch (e) {
+    trial?.dispose();
+    sh.dispose();
+    throw e;
+  }
+}
+
+function assembleHost(opts: Parameters<typeof createHost>[0], sh: ReturnType<typeof createSettingsHost>, spawner: Spawner, trial: ReturnType<typeof createT3Host>): HostBundle {
+  const { win, dataDir } = opts;
+  const { settings, store, images, skills, chatFolder, defaultFolder } = sh;
   const context = new ContextTracker(opts.id);
   context.start(win);
   const base = createRuntime({ spawner, bridgeDir: PathUtils.join(dataDir, "bridges"), customAgent: () => settings().customAgent });
@@ -75,7 +88,7 @@ export function createHost(opts: { id: string; version: string; win: any; dataDi
       return session;
     },
   };
-  const check = createDoctor({ win, spawner, runtime, settings });
+  const check = createDoctor({ win, spawner, runtime, settings, trial });
   // Agent folders whose zotero-cli skill this run has already brought up to date (`folder`, then where zotero-cli is).
   const prepared = new Set<string>();
   const doctor = () => { prepared.clear(); return check(); };
@@ -85,13 +98,18 @@ export function createHost(opts: { id: string; version: string; win: any; dataDi
 
   const host: PanelHost = {
     ...sh.host,
+    t3: trial?.port,
     runtime,
     currentContext() {
       const s = settings();
-      if (!s.followFocus) return [];
+      if (!trial && !s.followFocus) return [];
       return context.current(win)
         .filter((c) => s.attachSelection || c.kind !== "selection")
-        .map((c) => (c.kind === "area" && !s.attachAreas ? { ...c, image: undefined } : c));
+        .map((c) => {
+          if (c.kind === "area" && !s.attachAreas) return { ...c, image: undefined };
+          if (trial && c.kind === "reader" && c.text) return { ...c, text: sanitizeTrialHint(c.text) };
+          return c;
+        });
     },
     onContextChange: (cb) => context.on(cb),
     async search(q) {
@@ -170,5 +188,5 @@ export function createHost(opts: { id: string; version: string; win: any; dataDi
       return { cwd, brief: `${buildBrief()}\n\n${TOOL_SHEET}\n\n${DRAWING_GUIDE}\n\n${CALLOUT_GUIDE}\n\n${FORMAT_GUIDE}`, env: key && varName ? { [varName]: key } : {} };
     },
   };
-  return { host, spawner, context, prefetchPaper: () => papers.prefetch(host.currentContext()), importImage: images.importImage, knownCatalog: (b) => b === "custom" ? undefined : known.get(b), dispose: () => { offSettings(); sh.dispose(); context.stop(); } };
+  return { host, spawner, context, prefetchPaper: () => { if (!trial) papers.prefetch(host.currentContext()); }, importImage: images.importImage, knownCatalog: (b) => b === "custom" ? undefined : known.get(b), dispose: () => { trial?.dispose(); offSettings(); sh.dispose(); context.stop(); } };
 }

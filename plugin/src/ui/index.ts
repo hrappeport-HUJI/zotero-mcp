@@ -2,6 +2,7 @@
 // the parts together: header, the feed and composer (the chat), and the other screens. The conversation is
 // in chat.ts, setup health in health.ts, and the DOM of each part in messages / composer / views.
 import type { BackendId, Catalog, MountPanel, PanelHost, ZoteroRef } from "../types.ts";
+import { mountReading } from "./t3-chat.ts";
 import { STYLES } from "./styles.ts";
 import { Look } from "./appearance.ts";
 import { clear, cleanTitle, clip, copyText, env, errMessage, h, icon, initEnv, setKids } from "./dom.ts";
@@ -27,6 +28,7 @@ type View = "chat" | "history" | "settings" | "status" | "welcome";
 
 export const mountPanel: MountPanel = (root, host) => {
   initEnv(root);
+  if (host.t3) return mountReading(root,host,host.t3);
   return new Panel(root, host).handle;
 };
 

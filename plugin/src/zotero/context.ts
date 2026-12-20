@@ -3,6 +3,7 @@
 import type { ContextChip, ZoteroRef } from "../types.ts";
 import { t } from "../i18n.ts";
 import type { Key } from "../i18n.ts";
+import { tag as agentTag } from "./t3-marks.ts";
 
 const ANN_TYPE: Record<string, Key> = { highlight: "ann.highlight", underline: "ann.underline", note: "ann.note", text: "ann.text", image: "ann.image", ink: "ann.ink" };
 /** An annotation's type as Zotero's reader names it, in the user's language ("Highlight"). */
@@ -41,9 +42,53 @@ export function refOf(item: any, extra: Partial<ZoteroRef> = {}): ZoteroRef {
   };
 }
 
+function shortHash(text: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 0x01000193);
+  return (hash >>> 0).toString(36);
+}
+
+/** A quote explicitly added from the popup or dropped on the composer. */
+export function pinnedSelection(att: any, text: string, pageIndex?: number, pageLabel?: string): ContextChip {
+  const page = Number.isInteger(pageIndex) ? pageIndex : undefined;
+  return {
+    id: `selection:${att.key}:${page ?? "?"}:${shortHash(text)}`,
+    kind: "selection", label: t("chip.selection"), auto: false, pinned: true, text,
+    ref: refOf(att, { ...(page != null ? { pageIndex: page } : {}), ...(pageLabel ? { pageLabel } : {}) }),
+  };
+}
+
+function annotationPageIndex(ann: any): number | null {
+  try {
+    const position = ann.annotationPosition;
+    const page = (typeof position === "string" ? JSON.parse(position) : position)?.pageIndex;
+    return Number.isInteger(page) ? page : null;
+  } catch {
+    return null;
+  }
+}
+
+function isAgentMark(ann: any) {
+  return ann.getTags?.()?.some((entry: { tag: string }) => entry.tag === agentTag);
+}
+
+/** Selected annotations, drops and Reader menu commands share the same chip identity. */
+export function savedAnnotationChip(ann: any, att: any, o: { auto: boolean; image?: ContextChip["image"] | null }): ContextChip {
+  const label = ann.annotationPageLabel || "?";
+  const pageIndex = annotationPageIndex(ann);
+  const ref = refOf(att, { annotationKey: ann.key, pageLabel: label, ...(pageIndex != null ? { pageIndex } : {}) });
+  const own = { auto: o.auto, pinned: !o.auto, ref };
+  if (ann.annotationType === "image") {
+    return { id: `area:${ann.key}`, kind: "area", label: t("chip.areaPage", { page: label }), ...own, ...(o.image ? { image: o.image } : {}) };
+  }
+  return { id: `annotation:${ann.key}`, kind: "annotation", label: t("chip.annotationPage", { type: annotationType(ann.annotationType), page: label }), ...own, text: ann.annotationText || ann.annotationComment || "" };
+}
+
 export class ContextTracker {
   private listeners = new Set<() => void>();
   private selections = new Map<number, { text: string; pageIndex: number | null; pageLabel: string | null }>();
+  // Highlight Text and Select Area can save a mark without selecting it.
+  private recentCreated = new Map<number, { key: string; pageIndex: number | null }>();
   private notifierID: string | null = null;
   private disposers: (() => void)[] = [];
   /** Area PNGs by annotation key, with the box they show: a resized box is a new picture. */
@@ -61,7 +106,9 @@ export class ContextTracker {
   private onPopup = (event: any) => {
     const a = event.params?.annotation;
     if (!a?.text || !event.reader?._item) return;
-    this.selections.set(event.reader.itemID, { text: a.text, pageIndex: a.position?.pageIndex ?? null, pageLabel: a.pageLabel ?? null });
+    const id = event.reader._item.id ?? event.reader.itemID;
+    this.recentCreated.delete(id);
+    this.selections.set(id, { text: a.text, pageIndex: a.position?.pageIndex ?? null, pageLabel: a.pageLabel ?? null });
     this.changed();
   };
 
@@ -71,10 +118,29 @@ export class ContextTracker {
     this.pluginID = pluginID;
   }
 
+  private rememberCreated(ids: number[]): void {
+    const att = this.activeReader(this.win)?._item;
+    if (!att) return;
+    for (const id of ids) {
+      const ann = Zotero.Items.get(id);
+      if (!ann?.isAnnotation?.() || ann.deleted || ann.parentID !== att.id || isAgentMark(ann)) continue;
+      this.recentCreated.set(att.id, { key: ann.key, pageIndex: annotationPageIndex(ann) });
+    }
+  }
+
   start(win: any): void {
+    this.win = win;
     Zotero.Reader.registerEventListener("renderTextSelectionPopup", this.onPopup, this.pluginID);
     // An item event may be an annotation added, edited or deleted: the counts are rebuilt on the next ask.
-    this.notifierID = Zotero.Notifier.registerObserver({ notify: (_e: string, type: string) => { if (type === "item") this.annIndex.clear(); this.changed(); } }, ["tab", "item"], OBSERVER_ID);
+    this.notifierID = Zotero.Notifier.registerObserver({
+      notify: (event: string, type: string, ids: number[] = []) => {
+        if (type === "item") {
+          this.annIndex.clear();
+          if (this.active && event === "add") this.rememberCreated(ids);
+        }
+        this.changed();
+      },
+    }, ["tab", "item"], OBSERVER_ID);
     for (const id of ["zotero-items-tree", "zotero-collections-tree"]) {
       const el = win.document.getElementById(id);
       if (!el) continue;
@@ -82,7 +148,6 @@ export class ContextTracker {
       el.addEventListener("select", cb);
       this.disposers.push(() => el.removeEventListener("select", cb));
     }
-    this.win = win;
     this.disposers.push(() => this.watch(false));
     this.watch(this.active);
   }
@@ -117,7 +182,7 @@ export class ContextTracker {
       const reader = this.activeReader(win);
       if (!reader) return "library";
       const st = viewStats(reader);
-      const picked = (reader._internalReader?._state?.selectedAnnotationIDs ?? []).join(",");
+      const picked = this.selectedIDs(reader).join(",");
       return [reader.itemID, st?.pageIndex, st?.canCopy, picked].join("|");
     } catch {
       return "";
@@ -129,6 +194,7 @@ export class ContextTracker {
     if (this.notifierID) Zotero.Notifier.unregisterObserver(this.notifierID);
     for (const d of this.disposers.splice(0)) d();
     this.listeners.clear();
+    this.recentCreated.clear();
   }
 
   on(cb: () => void): () => void {
@@ -200,11 +266,10 @@ export class ContextTracker {
       ix = { n: 0, all: {}, pages: new Map() };
       for (const ann of att.getAnnotations?.() ?? []) {
         const kind = ANN_KIND[ann.annotationType] ?? "annotation";
-        let page: number | undefined;
-        try { page = JSON.parse(ann.annotationPosition || "{}").pageIndex; } catch { /* no position */ }
+        const page = annotationPageIndex(ann);
         ix.n++;
         ix.all[kind] = (ix.all[kind] ?? 0) + 1;
-        if (Number.isInteger(page)) { const c = ix.pages.get(page!) ?? {}; c[kind] = (c[kind] ?? 0) + 1; ix.pages.set(page!, c); }
+        if (page != null) { const c = ix.pages.get(page) ?? {}; c[kind] = (c[kind] ?? 0) + 1; ix.pages.set(page, c); }
       }
       this.annIndex.set(att.id, ix);
     }
@@ -214,27 +279,34 @@ export class ContextTracker {
     return `In this PDF: ${ix.n} annotation${ix.n > 1 ? "s" : ""} (${fmt(ix.all)})${here ? `; on this page: ${fmt(here)}` : ""}. Read them with \`zotero-cli annotations list --item-key ${itemKey}\` if useful.`;
   }
 
-  /** Annotations selected in the reader's sidebar or canvas: a selected area becomes an image chip, the rest text. */
-  private annotationChips(reader: any, att: any): ContextChip[] {
+  private selectedIDs(reader: any): string[] {
     // Copied into a local array first: this one comes from the reader's own window (another JS compartment), and an
     // array method called on it hands our callback's results back wrapped, not flattened.
     const ids: string[] = Array.from(reader._internalReader?._state?.selectedAnnotationIDs ?? []);
+    const id = reader._item?.id;
+    const recent = this.recentCreated.get(id);
+    const page = readerPageIndex(reader);
+    if (ids.length || (recent?.pageIndex != null && page != null && page !== recent.pageIndex)) this.recentCreated.delete(id);
+    return ids;
+  }
+
+  /** An explicit selection supersedes the last mark made with a toolbar tool. */
+  private annotationChips(reader: any, att: any): ContextChip[] {
+    const ids = this.selectedIDs(reader);
+    const recent = this.recentCreated.get(att.id);
+    if (!ids.length && recent) ids.push(recent.key);
     return ids.slice(0, 3).flatMap((id) => {
       const ann = Zotero.Items.getByLibraryAndKey(att.libraryID, id);
-      return ann?.isAnnotation?.() ? [this.annotationChip(ann, att, { auto: true, image: this.imageFor(ann, att) })] : [];
+      if (!ann?.isAnnotation?.() || ann.deleted || ann.parentID !== att.id || (recent && isAgentMark(ann))) {
+        if (recent) this.recentCreated.delete(att.id);
+        return [];
+      }
+      const image = ann.annotationType === "image" ? this.imageFor(ann, att) : null;
+      return [this.annotationChip(ann, att, { auto: true, image })];
     });
   }
 
-  /** One chip for an annotation; an image annotation is an "area". `auto` says whether the panel or the user added it. */
-  annotationChip(ann: any, att: any, o: { auto: boolean; image?: { mime: "image/png"; data: string } | null }): ContextChip {
-    const label = ann.annotationPageLabel || "?";
-    const ref: ZoteroRef = { ...refOf(att), annotationKey: ann.key, pageLabel: label, pageIndex: Number(JSON.parse(ann.annotationPosition || "{}").pageIndex ?? 0) };
-    const own = { auto: o.auto, pinned: !o.auto, ref };
-    if (ann.annotationType === "image") {
-      return { id: `area:${ann.key}`, kind: "area", label: t("chip.areaPage", { page: label }), ...own, ...(o.image ? { image: o.image } : {}) };
-    }
-    return { id: `annotation:${ann.key}`, kind: "annotation", label: t("chip.annotationPage", { type: annotationType(ann.annotationType), page: label }), ...own, text: ann.annotationText || ann.annotationComment || "" };
-  }
+  readonly annotationChip = savedAnnotationChip;
 
   /**
    * The area's PNG for the box as it is now, rendered by Zotero if it has not been yet; null when it cannot be had.

@@ -21,7 +21,7 @@ const MIN = 16;
 const PART = 8;
 
 /** The quote's [first, last] char index on the page (inclusive), or null. */
-export function findQuote(chars: ArrayLike<PdfChar>, quote: string): [number, number] | null {
+export function findQuote(chars: ArrayLike<PdfChar>, quote: string, uniqueFull = false, minLen = MIN): [number, number] | null {
   let text = "";
   const at: number[] = []; // folded code unit -> char index
   for (let i = 0; i < chars.length; i++) {
@@ -31,11 +31,18 @@ export function findQuote(chars: ArrayLike<PdfChar>, quote: string): [number, nu
     text += f;
     for (let k = 0; k < f.length; k++) at.push(i);
   }
+  // Persistent marks must never use the navigation fallback or a first-of-many match.
+  if (uniqueFull) {
+    const needle = fold(quote);
+    const pos = text.indexOf(needle);
+    return needle.length >= minLen && pos >= 0 && text.indexOf(needle, pos + 1) < 0
+      ? [at[pos]!, at[pos + needle.length - 1]!] : null;
+  }
   const words = quote.split(/\s+/).filter((w) => fold(w));
   const tried = new Set<string>();
   for (const part of [words, words.slice(0, PART), words.slice(-PART)]) {
     const needle = fold(part.join(""));
-    if (needle.length < MIN || tried.has(needle)) continue;
+    if (needle.length < minLen || tried.has(needle)) continue;
     tried.add(needle);
     const pos = text.indexOf(needle);
     if (pos >= 0) return [at[pos]!, at[pos + needle.length - 1]!];

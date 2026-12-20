@@ -9,6 +9,7 @@ import { WELCOME_STYLES } from "./styles-welcome.ts";
 import { LOOK_STYLES } from "./styles-look.ts";
 import { SKILL_STYLES } from "./styles-skills.ts";
 import { THINK_STYLES } from "./styles-think.ts";
+import { T3_STYLES } from "./styles-t3.ts";
 
 const BASE = `
 :host { display: block; height: 100%; min-width: 0; }
@@ -395,4 +396,4 @@ const BASE = `
 .zmc .set__saved span:empty { display: none; }
 `;
 
-export const STYLES = BASE + CHAT_STYLES + THINK_STYLES + WELCOME_STYLES + CONTEXT_STYLES + SKILL_STYLES + LOOK_STYLES;
+export const STYLES = BASE + CHAT_STYLES + THINK_STYLES + WELCOME_STYLES + CONTEXT_STYLES + SKILL_STYLES + LOOK_STYLES + T3_STYLES;

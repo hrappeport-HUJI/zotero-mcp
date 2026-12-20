@@ -3,6 +3,7 @@ import { injectPanel, type Injected } from "./inject.ts";
 import type { Panel } from "./panel.ts";
 import { prefs } from "./settings.ts";
 import { maybeRunTestScript } from "./testrunner.ts";
+import { PIN } from "../t3/wire.ts";
 import { startupWord } from "../locales/languages.ts";
 
 interface InitArgs { id: string; version: string; rootURI: string }
@@ -16,6 +17,8 @@ class ChatPlugin {
   /** Milliseconds spent reading plugin.js, in startup (of it, registering the Settings pane), and in loading panel.js for the panel or the pane: the budget tests' numbers. */
   readonly timing = { loadMs: 0, startupMs: 0, paneRegisterMs: 0, panelLoadMs: null as number | null, paneLoadMs: null as number | null };
   private panelModule: any = null;
+  private discussions = false;
+  private stopped = false;
   /** The reader's Translate (panel.js createTranslate), made on its first press. */
   private translate: ReturnType<typeof import("./panel.ts").createTranslate> | null = null;
 
@@ -36,6 +39,24 @@ class ChatPlugin {
     if (__TEST_HOOKS__ && first) await maybeRunTestScript(this, first);
   }
 
+  // Warm the synchronous Reader command on idle. A failed Trial check can retry
+  // on the next panel open or Reader interaction without adding a second menu.
+  private scheduleDiscussions(win: any) {
+    if (!win || this.discussions || this.stopped || Zotero.Profile.dir !== PIN.profileDir || Number(Zotero.Prefs.get("httpServer.port") ?? (PIN.profile === "main" ? 23119 : 0)) !== PIN.port) return;
+    this.discussions = true;
+    win.requestIdleCallback(async () => {
+      if (this.stopped) return;
+      try {
+        await this.module().registerDiscussions(this.init.id, (owner: any) => {
+          (this.windows.get(owner) ?? this.windows.get(Zotero.getMainWindow()))?.show();
+        }, () => !this.stopped);
+      } catch (e) {
+        this.discussions = false;
+        Zotero.logError(e);
+      }
+    });
+  }
+
   /** panel.js is a second bundle, read on first use (the panel, or Translate) so that Zotero's startup pays only for the container and button. */
   private module(): any {
     if (!this.panelModule) {
@@ -49,6 +70,7 @@ class ChatPlugin {
   }
 
   private loadPanel(win: any, shadow: ShadowRoot): Panel {
+    this.scheduleDiscussions(win);
     return this.module().createPanel({ id: this.init.id, version: this.init.version, win, dataDir: PathUtils.join(Zotero.Profile.dir, "zotero-chat"), shadow });
   }
 
@@ -99,6 +121,7 @@ class ChatPlugin {
    * the press being a second away.
    */
   private onSelectionPopup = (event: any): void => {
+    this.scheduleDiscussions(Zotero.getMainWindow());
     const s = prefs.json<{ translate?: boolean; uiLanguage?: string; backend?: string }>("settings", {});
     if (!event.params?.annotation?.text?.trim() || s.translate === false || s.backend === "custom") return;
     const box = event.doc.createElement("div");
@@ -139,6 +162,7 @@ class ChatPlugin {
 
   onMainWindowLoad(win: any): void {
     if (this.windows.has(win)) return;
+    this.scheduleDiscussions(win);
     const injected = injectPanel(win, (shadow) => this.loadPanel(win, shadow), prefs);
     if (injected) this.windows.set(win, injected);
   }
@@ -149,9 +173,11 @@ class ChatPlugin {
   }
 
   async shutdown(): Promise<void> {
+    this.stopped = true;
     Services.obs.removeObserver(this.paneObserver, PANE_TOPIC); // Zotero drops the pane itself when a plugin shuts down
     for (const win of [...this.windows.keys()]) this.onMainWindowUnload(win);
     this.translate?.dispose();
+    await this.panelModule?.waitForTrialClose();
   }
 }
 
