@@ -3,6 +3,7 @@ import type { ChatEvent, ChipSummary, ToolKind } from "../types.ts";
 import { requestCard } from "./requests.ts";
 import type { RequestCard, Decision, Attribution, RowMeta, Sync, Target } from "./contracts.ts";
 import { margins, stripMarksBlock, type MarginRow } from "./marks.ts";
+import { stripNoteBlock } from "./note-proposal.ts";
 import type { Origin, Paper, Pending, Sent } from "./papers.ts";
 import { PIN, type Attachment, type Args } from "./wire.ts";
 
@@ -40,6 +41,7 @@ interface Run {
   status: string;
   userMessageId?: string;
   ordinal?: number;
+  activeAttemptId?: string | null;
   contextHandoffId?: string | null;
   freshContext?: boolean;
   providerInstanceId?: string;
@@ -52,6 +54,9 @@ export interface Projection {
     title: string;
     runtimeMode: string;
     modelSelection: Target;
+    activeProviderThreadId?: string | null;
+    rollbackRequestId?: string;
+    rollbackFailure?: { requestId: string; message: string } | null;
     archivedAt?: string | null;
     deletedAt?: string | null;
   };
@@ -74,7 +79,7 @@ export interface Projection {
     transferId?: string;
     coveredRunOrdinals?: { from: number; to: number };
     history?: { omittedItemIds?: string[] };
-    delivery?: { omittedItemIds?: string[] };
+    delivery?: { status?: string; omittedItemIds?: string[] };
   }[];
   contextTransfers?: {
     id: string;
@@ -84,9 +89,22 @@ export interface Projection {
     status: string;
     resolution?: { strategy: string; contextHandoffId?: string };
   }[];
-  providerThreads?: { id: string; driver: string; providerInstanceId: string }[];
+  checkpointScopes?: {
+    id: string;
+    repositoryPath?: string | null;
+    kind?: string;
+  }[];
+  checkpoints?: {
+    id: string;
+    scopeId: string;
+    ordinalWithinScope: number;
+    appRunOrdinal?: number | null;
+    status: string;
+    conversationOnly?: true;
+  }[];
+  providerThreads?: { id: string; driver: string; providerInstanceId: string; providerSessionId?: string | null }[];
   providerTurns?: { id: string; model?: string | null; runAttemptId?: string; providerThreadId?: string }[];
-  attempts?: { id: string; driver?: string; runId: string; providerInstanceId?: string; providerThreadId?: string }[];
+  attempts?: { id: string; driver?: string; runId: string; providerInstanceId?: string; providerThreadId?: string; providerTurnId?: string | null }[];
 }
 export interface Snapshot {
   projection: Projection;
@@ -324,7 +342,74 @@ const ASSISTANT_ITEM_TYPES = new Set([
   "subagent",
 ]);
 
-export function project(snapshot: Snapshot | null, pages: readonly Page[], paper: Paper, sending = false, origin?: Origin) {
+export interface RewindTarget {
+  readonly runId: string;
+  readonly scopeId: string;
+  readonly checkpointId: string;
+  readonly targetOrdinal: number;
+  readonly laterTurns: number;
+}
+const LIVE_RUN = new Set(["queued", "preparing", "starting", "running", "waiting"]);
+const TERMINAL_RUN = new Set(["completed", "interrupted", "failed", "cancelled"]);
+function providerTurnForRun(p: Projection, run: Run) {
+  if (run.activeAttemptId === null) return undefined;
+  if (run.activeAttemptId) {
+    const direct = p.providerTurns?.find((t) => t.runAttemptId === run.activeAttemptId);
+    if (direct) return direct;
+    const attempt = p.attempts?.find((a) => a.id === run.activeAttemptId);
+    return attempt?.providerTurnId ? p.providerTurns?.find((t) => t.id === attempt.providerTurnId) : undefined;
+  }
+  const attempt = p.attempts?.find((a) => a.runId === run.id);
+  if (!attempt) return undefined;
+  return p.providerTurns?.find((t) => t.runAttemptId === attempt.id || (!!attempt.providerTurnId && t.id === attempt.providerTurnId));
+}
+export function rewindTarget(p: Projection, messageId: string): RewindTarget | null {
+  if (
+    p.thread.archivedAt ||
+    p.thread.deletedAt ||
+    p.runs.some((r) => LIVE_RUN.has(r.status)) ||
+    p.runtimeRequests.some((r) => r.status === "pending")
+  )
+    return null;
+  const activeThread = p.providerThreads?.find((t) => t.id === p.thread.activeProviderThreadId);
+  if (!activeThread?.providerSessionId || activeThread.providerInstanceId !== p.thread.modelSelection.instanceId)
+    return null;
+  const run = p.runs.find((r) => r.userMessageId === messageId && r.status !== "rolled_back");
+  if (!run || !TERMINAL_RUN.has(run.status) || !Number.isInteger(run.ordinal) || run.ordinal! < 1) return null;
+  const targetOrdinal = run.ordinal! - 1;
+  const scopes = new Map((p.checkpointScopes ?? []).map((s) => [s.id, s]));
+  const cp = (p.checkpoints ?? []).find((c) => {
+    if (!["ready", "missing", "error"].includes(c.status)) return false;
+    if ((c.appRunOrdinal ?? c.ordinalWithinScope) !== targetOrdinal) return false;
+    const scope = scopes.get(c.scopeId);
+    return !!scope && typeof scope.repositoryPath !== "string";
+  });
+  if (!cp) return null;
+  if (cp.conversationOnly === true) {
+    if (
+      !run.contextHandoffId ||
+      !p.contextHandoffs?.some((h) => h.id === run.contextHandoffId && h.delivery?.status === "inline")
+    )
+      return null;
+  } else if (targetOrdinal > 0) {
+    const prevRun = p.runs.find((r) => r.ordinal === targetOrdinal && r.status !== "rolled_back");
+    if (!prevRun) return null;
+    if (providerTurnForRun(p, prevRun)?.providerThreadId !== activeThread.id) return null;
+  }
+  const laterTurns = p.runs.filter(
+    (r) => typeof r.ordinal === "number" && r.ordinal > run.ordinal! && TERMINAL_RUN.has(r.status),
+  ).length;
+  return { runId: run.id, scopeId: cp.scopeId, checkpointId: cp.id, targetOrdinal, laterTurns };
+}
+
+export function project(
+  snapshot: Snapshot | null,
+  pages: readonly Page[],
+  paper: Paper,
+  sending = false,
+  origin?: Origin,
+  canRewind = !sending,
+) {
   const rows: MarginRow[] = [];
   const p = snapshot?.projection;
   const events: ChatEvent[] = [],
@@ -388,6 +473,11 @@ export function project(snapshot: Snapshot | null, pages: readonly Page[], paper
       const text = i.type === "user_message" ? question(raw, local?.prefixLength) : raw;
       const streaming = !!(i.streaming || message?.streaming || i.status === "running");
       const stripped = i.type === "assistant_message" ? stripMarksBlock(raw, streaming) : undefined;
+      const visibleNote = i.type === "assistant_message" ? stripNoteBlock(stripped?.text ?? raw, streaming) : undefined;
+      // A single disclosure can contain both fences. Count every note in the original reply
+      // even when stripping marks removed that whole disclosure from the visible text.
+      const strippedNote = stripped && stripped.text !== raw && raw.includes("za-note") && /<details/i.test(raw)
+        ? stripNoteBlock(raw, streaming) : visibleNote;
       const card = requestCard(p, r, key, !!(i.requestId && paper.responses?.includes(i.requestId)));
       if (card) requests.push(card);
       const rowOrigin: RowMeta["origin"] =
@@ -402,10 +492,17 @@ export function project(snapshot: Snapshot | null, pages: readonly Page[], paper
       const firstInRun = (i.type === "user_message" || ASSISTANT_ITEM_TYPES.has(i.type)) && !workspacePrep(r);
       const divider = handoffId && firstInRun && !shownHandoffs.has(handoffId);
       if (divider) shownHandoffs.add(handoffId);
+      const rw =
+        i.type === "user_message" && id && canRewind && !pending && !active && !approval
+          ? rewindTarget(p, id)
+          : null;
       const m: RowMeta = {
         handoffId: i.type === "handoff" || divider ? handoffId : undefined,
         sentContext: i.type === "user_message" ? formatContext(nonemptyContext(i.context) ?? message?.context, local) : undefined,
         marksPendingStream: stripped?.hasIncompleteBlock || undefined,
+        notePendingStream: strippedNote?.hasIncompleteBlock || undefined,
+        noteProposal: !streaming && strippedNote?.proposal ? strippedNote.proposal : undefined,
+        ...(rw ? { rewind: { laterTurns: rw.laterTurns } } : {}),
         key,
         at: i.updatedAt,
         origin: rowOrigin,
@@ -451,7 +548,7 @@ export function project(snapshot: Snapshot | null, pages: readonly Page[], paper
       )
         finish();
       const turn = tail?.turn ?? JSON.stringify([r.sourceThreadId, i.runId ?? key, key]);
-      const ev = work(i, turn, key, stripped?.text ?? text);
+      const ev = work(i, turn, key, visibleNote?.text ?? text);
       if (ev.t === "permission" && card?.kind === "approval") {
         ev.options = card.options.map((o) => ({
           id: o.decision,
@@ -471,8 +568,10 @@ export function project(snapshot: Snapshot | null, pages: readonly Page[], paper
         }
         if (ev.t === "text") {
           tail.answered = true;
-          if (origin && r.sourceThreadId === p.thread.id && !streaming && i.status === "completed" && ev.delta !== raw)
+          if (origin && r.sourceThreadId === p.thread.id && !streaming && i.status === "completed" && stripped && stripped.text !== raw)
             hiddenMarks.push(ev);
+          if (!streaming && i.status === "completed" && strippedNote?.hadBlock && !strippedNote.proposal)
+            ev.delta += (ev.delta ? "\n\n" : "") + "Could not parse the suggested vault note.";
           const handoffId = meta.get(turn)?.handoffId;
           meta.set(turn, handoffId ? { ...m, handoffId } : m);
         }

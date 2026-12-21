@@ -7,7 +7,7 @@ import { PassThrough } from "node:stream";
 import { runInNewContext } from "node:vm";
 import { setImmediate as tick } from "node:timers/promises";
 import { buildSync } from "esbuild";
-import { PIN, T3_PROFILE, encode, type Args, type Op } from "../../src/t3/wire.ts";
+import { PIN, RUNTIME_MODE, T3_PROFILE, encode, type Args, type Op } from "../../src/t3/wire.ts";
 
 const script = buildSync({
   entryPoints: ["src/t3/bridge.ts"],
@@ -458,6 +458,8 @@ test("hello negotiates context and both send operations forward only referenced,
   assert((await h.call("launch", {
     ...common, projectId: PIN.projectId, title: "Paper", modelSelection: { instanceId: "codex", model: "a" }, initialMessage: message,
   })).ok);
+  assert.equal(RUNTIME_MODE, "approval-required");
+  assert.equal(h.sent.at(-1).payload.runtimeMode, RUNTIME_MODE);
   assert.deepEqual(h.sent.at(-1).payload.initialMessage, message);
   const dispatch = { ...common, ...message, type: "message.dispatch" };
   assert((await h.call("dispatch", dispatch)).ok);
@@ -580,4 +582,70 @@ test("asset rejects other projects, off-origin paths, bad MIME and oversized dec
       failure === "thread" ? 0 : failure === "missing" ? 2 : 1);
     await h.call("close");
   }
+});
+
+test("checkpoint.rollback hardcodes restoreFiles: false and validates idle non-repo checkpoint preconditions", async () => {
+  const h = harness();
+  await h.call("hello", PIN);
+  const p = h.snapshot.projection as any;
+  p.runs = [{ id: "R1", ordinal: 1, status: "completed" }];
+  p.runtimeRequests = [];
+  p.checkpointScopes = [{ id: "S0", repositoryPath: null, kind: "root_run" }];
+  p.checkpoints = [{ id: "CP0", scopeId: "S0", ordinalWithinScope: 0, appRunOrdinal: null, status: "missing" }];
+
+  // Even if caller passes restoreFiles: true, outgoing RPC MUST hardcode restoreFiles: false
+  const cmdId = crypto.randomUUID();
+  const ok = await h.call("dispatch", {
+    type: "checkpoint.rollback",
+    threadId,
+    commandId: cmdId,
+    scopeId: "S0",
+    checkpointId: "CP0",
+    restoreFiles: true,
+  });
+  assert.equal(ok.ok, true);
+  const dispatched = h.sent.filter((f) => f.tag === "orchestration.dispatchCommand").at(-1);
+  assert.deepEqual(dispatched.payload, {
+    type: "checkpoint.rollback",
+    threadId,
+    commandId: cmdId,
+    scopeId: "S0",
+    checkpointId: "CP0",
+    restoreFiles: false,
+  });
+
+  // Reject stale checkpoint
+  p.checkpoints[0].status = "stale";
+  assert.equal((await h.call("dispatch", {
+    type: "checkpoint.rollback", threadId, commandId: crypto.randomUUID(), scopeId: "S0", checkpointId: "CP0",
+  })).error.code, "conflict");
+  p.checkpoints[0].status = "missing";
+
+  // Reject tracked-repo scope
+  p.checkpointScopes[0].repositoryPath = "/tmp/repo";
+  assert.equal((await h.call("dispatch", {
+    type: "checkpoint.rollback", threadId, commandId: crypto.randomUUID(), scopeId: "S0", checkpointId: "CP0",
+  })).error.code, "conflict");
+  p.checkpointScopes[0].repositoryPath = null;
+
+  // Reject active run
+  p.runs[0].status = "running";
+  assert.equal((await h.call("dispatch", {
+    type: "checkpoint.rollback", threadId, commandId: crypto.randomUUID(), scopeId: "S0", checkpointId: "CP0",
+  })).error.code, "conflict");
+  p.runs[0].status = "completed";
+
+  // Reject pending runtime request
+  p.runtimeRequests = [{ id: "REQ1", status: "pending" }];
+  assert.equal((await h.call("dispatch", {
+    type: "checkpoint.rollback", threadId, commandId: crypto.randomUUID(), scopeId: "S0", checkpointId: "CP0",
+  })).error.code, "conflict");
+  p.runtimeRequests = [];
+
+  // Reject archived thread
+  p.thread.archivedAt = "2026-12-20T00:00:00Z";
+  assert.equal((await h.call("dispatch", {
+    type: "checkpoint.rollback", threadId, commandId: crypto.randomUUID(), scopeId: "S0", checkpointId: "CP0",
+  })).error.code, "conflict");
+  await h.call("close");
 });

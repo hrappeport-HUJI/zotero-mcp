@@ -342,12 +342,26 @@ export const T3_STYLES = `
 .zmc .ubub__meta {
   display: flex; align-items: center; gap: 4px; padding-right: 2px; min-height: 16px;
 }
-.zmc .ubub__ctx-btn {
+.zmc .ubub__ctx-btn, .zmc .ubub__act-btn {
   width: 20px; height: 20px; color: var(--ink-faint);
   opacity: 0; transition: opacity var(--ease), color var(--ease);
 }
-.zmc :is(.msg--user-wrap:hover, .msg--user-wrap:focus-within) .ubub__ctx-btn { opacity: 1; }
-@media (hover: none) { .zmc .ubub__ctx-btn { opacity: 0.8; } }
+.zmc :is(.msg--user-wrap:hover, .msg--user-wrap:focus-within) :is(.ubub__ctx-btn, .ubub__act-btn),
+.zmc .msg--confirming .ubub__act-btn { opacity: 1; }
+.zmc .ubub__del-btn:hover { color: var(--danger); }
+@media (hover: none) { .zmc :is(.ubub__ctx-btn, .ubub__act-btn) { opacity: 0.8; } }
+.zmc .ubub__confirm {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px var(--s2);
+  max-width: min(92%, 34rem); padding: 6px var(--s2);
+  border: 1px solid var(--rule-strong); border-radius: var(--r1);
+  background: var(--paper-raised); color: var(--ink-muted); font-size: var(--fs-1); line-height: 1.35;
+}
+.zmc .ubub__confirm-tx { flex: 1 1 160px; text-align: right; }
+.zmc .ubub__confirm-acts { display: flex; flex: none; align-items: center; gap: var(--s1); }
+.zmc .ubub__confirm-del {
+  background: var(--danger); border-color: var(--danger); color: #fff;
+}
+.zmc .ubub__confirm-del:hover:not(:disabled) { filter: brightness(0.92); }
 .zmc .msg--pending .ubub { opacity: 0.72; border-style: dashed; }
 .zmc .pending-bar {
   display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s2);
@@ -564,6 +578,30 @@ export const T3_STYLES = `
   background: color-mix(in srgb, var(--ok) 10%, var(--paper-raised));
   color: var(--ink); font-size: var(--fs-1); font-weight: 500;
 }
+
+/* ---------- notebook echo bar (.nb-echo) & inline vault-note card (.inote) ---------- */
+.zmc .nb-echo { flex: none; border-bottom: 1px solid var(--rule); background: var(--paper-sunk); font-size: var(--fs-1); }
+.zmc .nb-echo__toggle { display: flex; align-items: center; gap: 6px; width: 100%; min-height: 28px; padding: 3px var(--s2) 3px var(--s3); border: 0; background: none; color: var(--ink-muted); font-size: inherit; text-align: left; }
+.zmc .nb-echo__toggle:hover { color: var(--ink); }
+.zmc :is(.nb-echo, .inote) svg { flex: none; width: 12px; height: 12px; }
+.zmc .nb-echo__sum { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-faint); }
+.zmc .nb-echo--open .nb-echo__chev { transform: rotate(180deg); }
+.zmc .nb-echo__list { max-height: 40vh; overflow: auto; padding: 0 var(--s2) var(--s2) var(--s3); }
+.zmc :is(.nb-echo__item, .inote--pending) { display: flex; flex-direction: column; gap: 3px; min-width: 0; max-width: 100%; }
+.zmc .nb-echo__item { padding-top: var(--s2); margin-top: var(--s2); border-top: 1px solid var(--rule); }
+.zmc :is(.nb-echo__head, .inote__head, .nb-echo__links, .inote__meta, .inote__links, .nb-echo__acts, .inote__foot, .inote--sent) { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; min-width: 0; max-width: 100%; }
+.zmc :is(.nb-echo__badge, .inote__badge) { padding: 0 5px; border: 1px solid var(--rule-strong); border-radius: var(--r1); color: var(--ink-muted); font-size: 10.5px; }
+.zmc :is(.nb-echo__title, .inote__title) { flex: 1 1 140px; min-width: 0; max-width: 100%; color: var(--ink); font-weight: 500; overflow-wrap: anywhere; }
+.zmc :is(.nb-echo__excerpt, .inote__body) { color: var(--ink-muted); overflow: hidden; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.zmc .inote__body--open { display: block; white-space: pre-wrap; max-height: 40vh; overflow: auto; }
+.zmc :is(.nb-echo__link, .inote__link, .inote__expand) { padding: 0; border: 0; background: none; height: auto; min-width: 0; max-width: 100%; overflow-wrap: anywhere; text-align: left; color: var(--link); font-size: inherit; }
+.zmc .inote { margin-top: var(--s2); font-size: var(--fs-1); color: var(--ink-muted); }
+.zmc .inote--pending { padding: 6px var(--s2); border: 1px solid var(--rule-strong); border-radius: var(--r2); background: var(--paper-raised); }
+.zmc :is(.inote__hint, .inote__tags) { color: var(--ink-faint); }
+.zmc .inote__why { font-style: italic; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.zmc .inote__expand { align-self: flex-start; }
+.zmc .inote__err { color: var(--danger); }
+.zmc .inote__ok { color: var(--ok); }
 
 .zmc .amarks-pop {
   position: absolute; top: 40px; right: var(--s2); bottom: auto; left: auto; z-index: 42;
@@ -794,7 +832,7 @@ export const T3_STYLES = `
 }
 
 /* ---------- glass mode (NO backdrop-filter on scrolling feed cards!) ---------- */
-.zmc[data-glass="on"] :is(.bg-rail, .conn-banner, .filter-bar, .imarks--pending, .ask, .perm--t3:not(.perm--done)) {
+.zmc[data-glass="on"] :is(.bg-rail, .conn-banner, .filter-bar, .imarks--pending, .ask, .perm--t3:not(.perm--done), .ubub__confirm, .nb-echo, .inote--pending) {
   background: var(--glass); border-color: var(--glass-line);
 }
 .zmc[data-glass="on"] .imarks--pending .imarks__list,
@@ -837,5 +875,6 @@ export const T3_STYLES = `
   .zmc .uthumb__lbl { width: 64px; }
   .zmc .chip__t { max-width: 136px; }
   .zmc .anchor-pill__jump { max-width: 12ch; }
+  .zmc .nb-echo__list { padding-left: var(--s2); }
 }
 `;

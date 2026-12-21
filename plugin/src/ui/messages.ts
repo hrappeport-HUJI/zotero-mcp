@@ -8,6 +8,8 @@ import type {
   Answer,
   AttachmentImage,
   MarkResult,
+  NotebookNoteProposal,
+  NotebookSendResult,
   OmittedAttachment,
   ProviderChoice,
   RequestCard,
@@ -34,6 +36,7 @@ import { formatDayLabel, renderAttributionMeta, renderDayDivider, renderHandoffD
 import { renderFullThreadLink } from "./margin-lens.ts";
 import { InlineMarksCard } from "./agent-marks.ts";
 import type { MarkAction } from "./agent-marks.ts";
+import { InlineNoteCard, proposalSig } from "./t3-notebook-ui.ts";
 import { formatPageBadge, hasGenuinePdfRef, openLightbox, openReadOnlyModal } from "./t3-lightbox.ts";
 
 export type { MsgActions };
@@ -47,6 +50,8 @@ export interface T3FeedHooks {
   reopenHandoff?(handoffId: string): void;
   retryDelivery(messageId: string): void;
   abandon(messageId: string): void;
+  rewind?(messageId: string, mode: "edit" | "delete"): Promise<void>;
+  hasDraft?(): boolean;
   openT3?(): void;
   // Quiet Reading Margin optional hooks
   omittedItems?(handoffId: string): readonly OmittedAttachment[];
@@ -69,6 +74,11 @@ export interface T3FeedHooks {
   }): Promise<AttachmentImage | null>;
   lightboxRoot?(): HTMLElement | null;
   lensMode?(): { active: boolean; totalTurns: number; onViewFullThread: () => void } | null;
+  noteSent?(rowKey: RowKey, proposal: NotebookNoteProposal): NotebookSendResult | undefined;
+  noteSending?(rowKey: RowKey, proposal: NotebookNoteProposal): boolean;
+  openReviewCount?(): number;
+  sendNoteToReview?(rowKey: RowKey, proposal: NotebookNoteProposal): Promise<NotebookSendResult>;
+  copyNoteMarkdown?(proposal: NotebookNoteProposal): Promise<void>;
 }
 
 function decorateOrphanCites(container: HTMLElement, t3: T3FeedHooks | null): void {
@@ -131,6 +141,7 @@ class AssistantView {
   private parts = h("div.parts");
   private foot = h("div.foot", { hidden: true });
   private marksCard: InlineMarksCard;
+  private noteCard: InlineNoteCard;
   private segs: SegView[] = [];
   private sourcesOpen = false;
   private sourcesFor: AssistantMessage | null = null;
@@ -162,11 +173,22 @@ class AssistantView {
           : Promise.resolve({ done: [], skipped: [] }),
       onJump: (ref) => this.actions.open(ref),
     });
-    this.el = h("div.msg.msg--assistant", { role: "article" }, this.metaSlot, this.parts, this.foot, this.marksCard.el);
+    this.noteCard = new InlineNoteCard({
+      onSendToReview: (p) => {
+        const t3 = this.currentT3;
+        const key = this.lastMeta?.key;
+        if (!t3?.sendNoteToReview || !key) return Promise.reject(new Error("Vault is not configured"));
+        return t3.sendNoteToReview(key, p);
+      },
+      onCopyMarkdown: (p) =>
+        this.currentT3?.copyNoteMarkdown ? this.currentT3.copyNoteMarkdown(p) : Promise.reject(new Error("Unavailable")),
+    });
+    this.el = h("div.msg.msg--assistant", { role: "article" }, this.metaSlot, this.parts, this.foot, this.marksCard.el, this.noteCard.el);
   }
 
   dispose(): void {
     this.marksCard.dispose();
+    this.noteCard.dispose();
   }
 
   patch(msg: AssistantMessage, flags: PatchFlags, t3: T3FeedHooks | null): void {
@@ -198,11 +220,21 @@ class AssistantView {
     }
     const rowMarks = meta && t3?.marksForRow ? t3.marksForRow(meta.key) : [];
     const marksPendingStream = !!meta?.marksPendingStream;
+    const noteProp = meta?.noteProposal;
+    const noteSent = meta && noteProp && t3?.noteSent ? t3.noteSent(meta.key, noteProp) : undefined;
+    const noteSending = !!(meta && noteProp && t3?.noteSending?.(meta.key, noteProp));
+    const reviewOpen = t3?.openReviewCount?.() ?? 0;
     const p4Key = t3
       ? JSON.stringify([
           resolvedAnchors.map((a) => [a.id, a.label, a.color ?? "", a.state]),
           marksPendingStream,
           rowMarks.map((m) => [m.id, m.state, m.kind, m.quote ?? "", m.comment ?? "", m.reason ?? "", m.ref.pageLabel ?? "", m.ref.annotationKey ?? ""]),
+          !!meta?.notePendingStream,
+          noteProp ? proposalSig(noteProp) : "",
+          noteSent?.id ?? "",
+          noteSending,
+          reviewOpen,
+          !!t3.sendNoteToReview,
         ])
       : "";
     const sameMsg = this.msg === msg;
@@ -241,6 +273,14 @@ class AssistantView {
         setKids(this.metaSlot, mEl);
       }
       this.marksCard.update(rowMarks, marksPendingStream);
+      this.noteCard.update({
+        proposal: noteProp,
+        pendingStream: !!meta.notePendingStream,
+        sentResult: noteSent,
+        sending: noteSending,
+        openReviewCount: reviewOpen,
+        canSend: !!t3?.sendNoteToReview,
+      });
     } else {
       delete this.el.dataset.rowKey;
       if (this.lastMetaSig !== "") {
@@ -249,6 +289,7 @@ class AssistantView {
         setKids(this.metaSlot);
       }
       this.marksCard.update([], false);
+      this.noteCard.update({});
     }
     const ctx: Ctx = { msg, live: flags.live && !msg.done, expandTools: flags.expandTools, actions: this.actions, announce: this.announce };
     if (!sameMsg || !sameOpts || !sameT3) {
@@ -651,18 +692,132 @@ function userView(
         icon("more"),
       )
     : null;
+  const rewindInfo = meta.rewind;
+  const canRewind = !!rewindInfo && !!t3.rewind;
+  let editBtn: HTMLButtonElement | null = null;
+  let deleteBtn: HTMLButtonElement | null = null;
+  let confirmEl: HTMLElement | null = null;
+  let confirmMode: "edit" | "delete" | null = null;
+  let busy = false;
+  let wrapEl: HTMLElement | null = null;
+
+  const closeConfirm = (restoreFocus = false) => {
+    const prev = confirmMode;
+    confirmMode = null;
+    wrapEl?.classList.remove("msg--confirming");
+    if (confirmEl) {
+      confirmEl.hidden = true;
+      setKids(confirmEl);
+    }
+    if (restoreFocus && prev) {
+      (prev === "edit" ? editBtn : deleteBtn)?.focus?.();
+    }
+  };
+
+  const renderConfirm = (mode: "edit" | "delete") => {
+    if (!confirmEl || !rewindInfo || !t3.rewind) return;
+    const later = rewindInfo.laterTurns;
+    const laterText = later === 1 ? "turn" : "turns";
+    const draftNote = mode === "edit" && t3.hasDraft?.() ? " Replaces your current draft." : "";
+    const msg =
+      mode === "edit"
+        ? (later === 0
+            ? "Edit this message? Removes its reply so you can resend."
+            : `Edit this message? Removes its reply and ${later} later ${laterText}.`) + draftNote
+        : later === 0
+          ? "Delete this message and its reply?"
+          : `Delete this message, its reply, and ${later} later ${laterText}?`;
+    const confirmBtn = h(
+      `button.btn.btn--sm${mode === "delete" ? ".btn--danger.ubub__confirm-del" : ""}`,
+      {
+        type: "button",
+        onclick: () => {
+          if (busy || !t3.rewind) return;
+          busy = true;
+          confirmBtn.disabled = true;
+          cancelBtn.disabled = true;
+          if (editBtn) editBtn.disabled = true;
+          if (deleteBtn) deleteBtn.disabled = true;
+          confirmBtn.textContent = "Rewinding…";
+          void t3.rewind(m.id, mode).catch(() => {
+            busy = false;
+            if (editBtn) editBtn.disabled = false;
+            if (deleteBtn) deleteBtn.disabled = false;
+            closeConfirm(false);
+          });
+        },
+      },
+      mode === "edit" ? "Edit" : "Delete",
+    ) as HTMLButtonElement;
+    const cancelBtn = h(
+      "button.btn.btn--sm.btn--quiet",
+      { type: "button", onclick: () => { if (!busy) closeConfirm(true); } },
+      "Cancel",
+    ) as HTMLButtonElement;
+    confirmEl.hidden = false;
+    wrapEl?.classList.add("msg--confirming");
+    setKids(
+      confirmEl,
+      h("span.ubub__confirm-tx", null, msg),
+      h("div.ubub__confirm-acts", null, confirmBtn, cancelBtn),
+    );
+    cancelBtn.focus?.();
+  };
+
+  const toggleConfirm = (mode: "edit" | "delete") => {
+    if (busy) return;
+    if (confirmMode === mode) closeConfirm(false);
+    else {
+      confirmMode = mode;
+      renderConfirm(mode);
+    }
+  };
+
+  if (canRewind) {
+    editBtn = h(
+      "button.iconbtn.iconbtn--sm.ubub__act-btn.ubub__edit-btn",
+      {
+        type: "button",
+        title: "Edit and resend",
+        "aria-label": "Edit and resend",
+        onclick: () => toggleConfirm("edit"),
+      },
+      icon("pencil"),
+    ) as HTMLButtonElement;
+    deleteBtn = h(
+      "button.iconbtn.iconbtn--sm.ubub__act-btn.ubub__del-btn",
+      {
+        type: "button",
+        title: "Delete from here",
+        "aria-label": "Delete from here",
+        onclick: () => toggleConfirm("delete"),
+      },
+      icon("trash"),
+    ) as HTMLButtonElement;
+    confirmEl = h("div.ubub__confirm", { hidden: true });
+    confirmEl.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !busy && confirmMode) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeConfirm(true);
+      }
+    });
+  }
+
   const actionsRow =
-    originEl || sentCtxBtn
-      ? h("div.ubub__meta", null, originEl, sentCtxBtn)
+    originEl || editBtn || deleteBtn || sentCtxBtn
+      ? h("div.ubub__meta", null, originEl, editBtn, deleteBtn, sentCtxBtn)
       : null;
   const pendingEl = renderPendingBar(meta, t3.blockedReason(), (id) => t3.retryDelivery(id), (id) => t3.abandon(id));
-  return h(
+  wrapEl = h(
     `div.msg.msg--user.msg--user-wrap${meta.pending ? ".msg--pending" : ""}`,
     { dataset: { rowKey: meta.key } },
     actionsRow,
     bubble,
+    confirmEl,
     pendingEl,
   );
+  return wrapEl;
 }
 
 function noticeView(m: NoticeMessage, actions: MsgActions): HTMLElement {
@@ -903,6 +1058,8 @@ export class Feed {
             meta?.at ?? "",
             meta?.sentContext ?? "",
             meta?.pending ? (blocked ?? "") : "",
+            meta?.rewind ? meta.rewind.laterTurns : -1,
+            !!this.t3.rewind,
             this.retryEpoch,
           ])
         : "";

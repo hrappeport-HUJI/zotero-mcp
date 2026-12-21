@@ -84,6 +84,38 @@ export interface DraggedFigure {
   readonly rect: readonly [number, number, number, number];
 }
 
+export interface NotebookMatch {
+  readonly title: string;
+  readonly schema: "literature" | "idea" | "lab" | "project" | "note";
+  readonly relativePath: string;
+  readonly excerpt: string;
+  readonly links: readonly string[];
+  readonly matchedBy: "doi" | "zotero_key" | "path" | "title";
+  open(): void;
+  openLink(linkTarget: string): void;
+}
+export interface NotebookLookupResult {
+  readonly matches: readonly NotebookMatch[];
+  readonly openReviewCount: number;
+}
+export interface NotebookNoteProposal {
+  readonly schema: "literature_note_v1" | "idea_v1";
+  readonly title: string;
+  readonly epistemicStatus: string;
+  readonly targetDir: "Library/Literature" | "Library/Ideas";
+  readonly why?: string;
+  readonly tags: readonly string[];
+  readonly links: readonly string[];
+  readonly body: string;
+}
+export interface NotebookSendResult {
+  readonly id: string;
+  readonly filename: string;
+  readonly relativePath: string;
+  readonly openReviewCount: number;
+  open(): void;
+}
+
 /** Sidecar for one ChatEvent; keyed in ReadingView.meta by the event's `id` (user, tool, permission) or `turn` (others). */
 export interface RowMeta {
   readonly key: RowKey;
@@ -104,6 +136,12 @@ export interface RowMeta {
   readonly sentContext?: string;
   /** True while an assistant turn is streaming an unclosed `za-marks` / `<details>` proposal block. */
   readonly marksPendingStream?: boolean;
+  /** Present on user rows eligible for T3 conversation-only rewind (edit/delete from here). */
+  readonly rewind?: { readonly laterTurns: number };
+  /** Proposed vault note parsed from a complete `za-note` block. */
+  readonly noteProposal?: NotebookNoteProposal;
+  /** True while an assistant turn is streaming an unclosed `za-note` / `<details>` proposal block. */
+  readonly notePendingStream?: boolean;
 }
 
 export type Decision = "accept" | "acceptForSession" | "acceptAlways" | "decline" | "cancel";
@@ -266,6 +304,12 @@ export interface ReadingPort {
   onLiveFigure?(cb: (event: { readonly paperKey: PaperKey; readonly chip: ContextChip } | null) => void): () => void;
   /** Pointer-drag hover state when dragging a highlighted PDF figure/crop over the chat sidebar. */
   onFigureDragHover?(cb: (active: boolean) => void): () => void;
+  /** Optional local Markdown vault lookup (hidden when unconfigured or in Trial profile). */
+  lookupNotebook?(ref: ZoteroRef): Promise<NotebookLookupResult | null>;
+  /** Write a proposed vault note into the configured review folder (never overwrites). */
+  sendNoteToReview?(ref: ZoteroRef, proposal: NotebookNoteProposal): Promise<NotebookSendResult>;
+  /** Format a clean Markdown copy of a proposed vault note for clipboard copy. */
+  formatNoteMarkdown?(ref: ZoteroRef, proposal: NotebookNoteProposal): Promise<string>;
 }
 
 /** Bound to one PaperKey for life. Stale actions reject with ContractError{code:"stale"} and republish state. */
@@ -307,5 +351,9 @@ export interface PaperHandle {
     readonly caption?: string;
     readonly rect: readonly [number, number, number, number];
   }): Promise<ContextChip>;
+  rewind?(
+    messageId: string,
+    mode: "edit" | "delete",
+  ): Promise<{ readonly text: string; readonly chips: readonly ContextChip[] } | void>;
   release(): void;
 }

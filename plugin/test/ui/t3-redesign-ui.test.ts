@@ -433,6 +433,7 @@ async function mountQuiet(
     consumeDraggedFigure?: () => DraggedFigure | null;
     onSwitchPaper?: (paperKey: PaperKey) => void;
     onCreateElement?: (tag: string, el: FakeEl) => void;
+    rewind?: (messageId: string, mode: "edit" | "delete") => Promise<{ readonly text: string; readonly chips: readonly ContextChip[] } | void>;
   } = {},
 ) {
   const doc = new FakeDocument();
@@ -475,6 +476,7 @@ async function mountQuiet(
     setSettings: [] as Partial<PanelSettings>[],
     dropChips: 0,
     consumeDraggedFigure: 0,
+    rewind: [] as Array<{ messageId: string; mode: "edit" | "delete" }>,
   };
 
   const handle: PaperHandle = {
@@ -534,6 +536,14 @@ async function mountQuiet(
           renderFigure: async (c: { pageIndex: number; pageLabel: string; label: string; caption?: string; rect: readonly [number, number, number, number] }) => {
             calls.renderFigure.push(c);
             return opts.renderFigure!(c);
+          },
+        }
+      : {}),
+    ...(opts.rewind
+      ? {
+          rewind: async (messageId: string, mode: "edit" | "delete") => {
+            calls.rewind.push({ messageId, mode });
+            return opts.rewind!(messageId, mode);
           },
         }
       : {}),
@@ -1880,4 +1890,118 @@ test("onFigureDragHover toggles composer drop veil independently of native drag 
   assert.equal(composer.classList.contains("composer--drop"), true, "dragleave must not hide active pointer-drag hover");
   ctx.emitDragHover(false);
   assert.equal(composer.classList.contains("composer--drop"), false);
+});
+
+test("0.18.0.14: Edit & Delete hover buttons, inline confirm with laterTurns/Escape, and visibility toggle", async () => {
+  const events: ChatEvent[] = [
+    { t: "user", id: "u1", text: "Old question", chips: [] },
+    { t: "turn_start", turn: "a1" },
+    { t: "text", turn: "a1", delta: "Answer" },
+    { t: "turn_end", turn: "a1", stop: "end_turn" },
+  ];
+  const makeMeta = (rewind?: { laterTurns: number }) =>
+    new Map<string, RowMeta>([
+      ["u1", { key: "rk-u1", messageId: "u1", at: "2026-12-20T10:00:00Z", origin: "zotero", anchorIds: [], ...(rewind ? { rewind } : {}) }],
+      ["a1", { key: "rk-a1", at: "2026-12-20T10:00:05Z", origin: "zotero", anchorIds: [] }],
+    ]);
+  const figRect: readonly [number, number, number, number] = [0.15, 0.2, 0.5, 0.35];
+  const restoredChip: ContextChip = {
+    id: "restored-fig",
+    kind: "area",
+    label: "Fig 1 · p.2",
+    auto: false,
+    pinned: true,
+    image: { mime: "image/png", data: TINY_PNG },
+    ref: { libraryID: 1, itemKey: "BELL24", attachmentKey: "PDF00001", pageIndex: 1, pageLabel: "2", rect: figRect },
+  };
+  let ctx!: Awaited<ReturnType<typeof mountQuiet>>;
+  ctx = await mountQuiet(
+    makeView({ events, meta: makeMeta({ laterTurns: 2 }), draft: { revision: 1, text: "existing draft", chips: [] } }),
+    {
+      renderFigure: async (c) => ({
+        id: "recrop", kind: "area", label: c.label, auto: false, pinned: true,
+        image: { mime: "image/png", data: TINY_PNG },
+        ref: { libraryID: 1, itemKey: "BELL24", attachmentKey: "PDF00001", pageIndex: c.pageIndex, pageLabel: c.pageLabel, rect: c.rect },
+      }),
+      rewind: async (messageId, mode) => {
+        if (mode === "edit") {
+          const next = makeView({
+            events: [],
+            meta: new Map(),
+            draft: { revision: 2, text: "Old question", chips: [restoredChip] },
+          });
+          ctx.push(next);
+          return { text: "Old question", chips: [restoredChip] };
+        }
+        return undefined;
+      },
+    },
+  );
+
+  // Hover action buttons appear when meta.rewind is present
+  const editBtn = ctx.root.querySelector(".ubub__edit-btn")!;
+  const delBtn = ctx.root.querySelector(".ubub__del-btn")!;
+  assert.ok(editBtn);
+  assert.ok(delBtn);
+
+  // Open Edit confirm -> shows laterTurns AND draft replacement note
+  editBtn.click();
+  const confirm = ctx.root.querySelector(".ubub__confirm")!;
+  assert.equal(confirm.hidden, false);
+  assert.match(confirm.textContent, /2 later turns/);
+  assert.match(confirm.textContent, /Replaces your current draft/);
+  // Escape cancels and returns focus to Edit button
+  confirm.dispatchEvent(new FakeEvent("keydown", { key: "Escape", bubbles: true }));
+  assert.equal(confirm.hidden, true);
+  assert.equal(ctx.doc.activeElement, editBtn);
+
+  // Open Delete confirm -> Cancel closes it
+  delBtn.click();
+  assert.match(confirm.textContent, /Delete this message, its reply, and 2 later turns\?/);
+  confirm.querySelectorAll("button").find((b) => b.textContent === "Cancel")!.click();
+  assert.equal(confirm.hidden, true);
+
+  // When meta.rewind disappears (e.g. working), buttons disappear cleanly
+  ctx.push(makeView({ events, meta: makeMeta(undefined), sync: "working", draft: { revision: 1, text: "existing draft", chips: [] } }));
+  assert.equal(ctx.root.querySelector(".ubub__edit-btn"), null);
+  assert.equal(ctx.root.querySelector(".ubub__del-btn"), null);
+
+  // Restore meta.rewind, confirm Edit -> restores text, thumbnail, crop rect, and focuses composer
+  ctx.push(makeView({ events, meta: makeMeta({ laterTurns: 2 }), draft: { revision: 1, text: "existing draft", chips: [] } }));
+  ctx.root.querySelector(".ubub__edit-btn")!.click();
+  ctx.root.querySelector(".ubub__confirm")!.querySelectorAll("button").find((b) => b.textContent === "Edit")!.click();
+  await flush();
+  assert.deepEqual(ctx.calls.rewind, [{ messageId: "u1", mode: "edit" }]);
+  const input = ctx.root.querySelector(".cin")!;
+  assert.equal(input.value, "Old question");
+  assert.equal(ctx.doc.activeElement, input);
+  assert.equal(ctx.root.querySelectorAll(".thumb--mini").length, 1);
+
+  // Verify chipCropRects was seeded from restored chip.ref.rect
+  ctx.root.querySelector(".thumb__main")!.click();
+  ctx.root.querySelector(".t3-lb__crop-btn")!.click();
+  await flush();
+  const cropBox = ctx.root.querySelector(".t3-lb__crop-box")!;
+  assert.equal(cropBox.style.left, "15%");
+  assert.equal(cropBox.style.top, "20%");
+  assert.equal(cropBox.style.width, "50%");
+  assert.equal(cropBox.style.height, "35%");
+});
+
+test("0.18.0.14: Delete confirmation calls rewind(id, 'delete') without altering composer draft", async () => {
+  const events: ChatEvent[] = [{ t: "user", id: "u1", text: "Bye", chips: [] }];
+  const meta = new Map<string, RowMeta>([
+    ["u1", { key: "rk-u1", messageId: "u1", at: "2026-12-20T10:00:00Z", origin: "zotero", anchorIds: [], rewind: { laterTurns: 0 } }],
+  ]);
+  const ctx = await mountQuiet(
+    makeView({ events, meta, draft: { revision: 1, text: "keep me", chips: [] } }),
+    { rewind: async () => undefined },
+  );
+  ctx.root.querySelector(".ubub__del-btn")!.click();
+  const confirm = ctx.root.querySelector(".ubub__confirm")!;
+  assert.match(confirm.textContent, /Delete this message and its reply\?/);
+  confirm.querySelector(".ubub__confirm-del")!.click();
+  await flush();
+  assert.deepEqual(ctx.calls.rewind, [{ messageId: "u1", mode: "delete" }]);
+  assert.equal(ctx.root.querySelector(".cin")!.value, "keep me");
 });

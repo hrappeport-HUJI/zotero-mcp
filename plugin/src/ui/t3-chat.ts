@@ -1,13 +1,16 @@
 // Quiet Reading Margin T3 panel controller.
 // Binds strictly to ReadingPort / PaperHandle / ReadingView from plugin/src/t3/contracts.ts.
 // Stock ACP panel (index.ts) remains untouched when host.t3 is absent.
-import type { ContextChip, MountPanel, PanelHost } from "../types.ts";
+import type { ContextChip, MountPanel, PanelHost, ZoteroRef } from "../types.ts";
 import type {
   Anchor,
   Answer,
   BackgroundRow,
   Intent,
   MarkResult,
+  NotebookMatch,
+  NotebookNoteProposal,
+  NotebookSendResult,
   PaperHandle,
   PaperKey,
   ReadingPort,
@@ -15,6 +18,7 @@ import type {
   RowKey,
   Target,
 } from "../t3/contracts.ts";
+import { RUNTIME_MODE } from "../t3/wire.ts";
 import { copyText, env, h, icon, initEnv, setKids } from "./dom.ts";
 import { imageChips, imageFiles } from "./images.ts";
 import { Feed } from "./messages.ts";
@@ -39,6 +43,7 @@ import {
 } from "./margin-lens.ts";
 import { AgentMarksPopover } from "./agent-marks.ts";
 import type { MarkAction } from "./agent-marks.ts";
+import { NotebookEchoBar, proposalSig } from "./t3-notebook-ui.ts";
 
 export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPort): ReturnType<MountPanel> {
   initEnv(root);
@@ -61,6 +66,13 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
   let pendingReveal: { paperKey: string; anchorId: string } | null = null;
   let pendingAttachFigure: { paperKey: string; chip: ContextChip } | null = null;
   let pendingFocusFilter = false;
+  let notebookMatches: readonly NotebookMatch[] = [];
+  let openReviewCount = 0;
+  let reviewCountEpoch = 0;
+  const noteKey = (rowKey: RowKey, proposal: NotebookNoteProposal) => `${rowKey}\0${proposalSig(proposal)}`;
+  const sentNotes = new Map<string, NotebookSendResult>();
+  const sendingNotes = new Set<string>();
+  let lastNoteRef: ZoteroRef | null = null;
 
   const alertEl = h("div.inlineerr", { role: "alert", hidden: true });
   const showError = (msg: string) => {
@@ -412,6 +424,10 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
       agentMarksPopover.toggle(anchorEl);
     },
     onInspectOutgoing: inspectOutgoing,
+    onDraftNote: () =>
+      prefill(
+        "Draft a vault note for this paper (literature_note_v1 or idea_v1) grounded in our discussion and the paper's evidence, linking relevant existing notes in my vault.",
+      ),
   });
 
   const bgRail = new BackgroundRail({
@@ -427,6 +443,22 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
     onJumpPdf: (ref) => void host.open(ref),
     onShowAll: () => setFilter(null),
     onRelink: (anchorId, annotationKey) => act((p) => p.relink(anchorId, annotationKey)),
+  });
+
+  /** Put an editable prompt in the composer (append to an existing draft); never sends. */
+  function prefill(prompt: string): void {
+    input.value = input.value.trim() ? `${input.value}\n\n${prompt}` : prompt;
+    autosize();
+    syncSendButton();
+    saveDraft(input.value, effectiveChips());
+    input.focus?.();
+  }
+
+  const notebookEcho = new NotebookEchoBar({
+    onDiscuss: (m) =>
+      prefill(
+        `Regarding my note "${m.title}"${m.excerpt ? `: "${m.excerpt}"` : ""}\n\nHow does the evidence in this paper support, complicate, or leave this unresolved?`,
+      ),
   });
 
   const t3Hooks: T3FeedHooks = {
@@ -446,6 +478,35 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
     dismissHandoff: (hid) => act((p) => p.dismissHandoff(hid)),
     retryDelivery: (messageId: string) => act((p) => p.retryDelivery(messageId)),
     abandon: (messageId: string) => act((p) => p.abandon(messageId)),
+    hasDraft: () => !!input.value.trim() || effectiveChips().some((c) => c.kind !== "reader" && c.kind !== "paper"),
+    rewind: async (messageId: string, mode: "edit" | "delete") => {
+      const paper = handle;
+      if (!paper?.rewind) return;
+      const gen = generation;
+      showError("");
+      try {
+        const restored = await paper.rewind(messageId, mode);
+        if (mode === "edit" && restored && handle === paper && generation === gen) {
+          removedChipIds.clear();
+          localAttachedChips.clear();
+          chipCropRects.clear();
+          for (const chip of restored.chips) {
+            if (chip.ref.rect && chip.ref.rect.length === 4) {
+              chipCropRects.set(chip.id, [chip.ref.rect[0], chip.ref.rect[1], chip.ref.rect[2], chip.ref.rect[3]]);
+            }
+          }
+          input.value = restored.text;
+          autosize();
+          contextStrip.update(effectiveChips(), view?.paperKey, writtenMarkKeys());
+          syncSendButton();
+          input.focus?.();
+          input.setSelectionRange?.(restored.text.length, restored.text.length);
+        }
+      } catch (e) {
+        if (handle === paper) showError(e instanceof Error ? e.message : "Could not rewind conversation");
+        throw e;
+      }
+    },
     openT3,
     anchorById: (id) => view?.anchors.find((a) => a.id === id),
     anchorByAnnotationKey: (key) => view?.anchors.find((a) => a.ref.annotationKey === key),
@@ -469,6 +530,44 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
     markAction: runMarkAction,
     loadAttachment: (ref) => (handle?.loadAttachment ? handle.loadAttachment(ref) : Promise.resolve(null)),
     lightboxRoot: () => app,
+    noteSent: (rowKey, proposal) => sentNotes.get(noteKey(rowKey, proposal)),
+    noteSending: (rowKey, proposal) => sendingNotes.has(noteKey(rowKey, proposal)),
+    openReviewCount: () => openReviewCount,
+    ...(port.sendNoteToReview
+      ? {
+          sendNoteToReview: async (rowKey: RowKey, proposal: NotebookNoteProposal) => {
+            const ref = lastNoteRef;
+            if (!port.sendNoteToReview || !ref) throw new Error("Vault is not configured");
+            const k = noteKey(rowKey, proposal);
+            const existing = sentNotes.get(k);
+            if (existing) return existing;
+            if (sendingNotes.has(k)) throw new Error("Already sending to Review");
+            const gen = generation;
+            sendingNotes.add(k);
+            if (view) paint(view, true);
+            try {
+              const result = await port.sendNoteToReview(ref, proposal);
+              if (gen !== generation) throw new Error("The selected paper changed");
+              sentNotes.set(k, result);
+              reviewCountEpoch++;
+              openReviewCount = result.openReviewCount;
+              return result;
+            } finally {
+              if (gen === generation) {
+                sendingNotes.delete(k);
+                if (view) paint(view, true);
+              }
+            }
+          },
+        }
+      : {}),
+    copyNoteMarkdown: async (proposal: NotebookNoteProposal) => {
+      const ref = lastNoteRef;
+      const md = port.formatNoteMarkdown && ref
+        ? await port.formatNoteMarkdown(ref, proposal)
+        : `# ${proposal.title}\n\n${proposal.body}`;
+      if (!(await copyText(md))) throw new Error("Clipboard unavailable");
+    },
     lensMode: () => {
       const v = view;
       const anchor = filteredAnchor(v);
@@ -785,6 +884,7 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
     bgRail.el,
     connBanner.el,
     filterBar.el,
+    notebookEcho.el,
     h("div.body", null, h("div.chat", null, feed.el, dock)),
   );
 
@@ -934,6 +1034,7 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
       detail: v.detail,
       runtimeMode: v.runtimeMode,
       markCount: v.marks.length,
+      canDraftNote: !!port.sendNoteToReview,
     });
     agentMarksPopover.update(v.marks, v.agentFilter);
     bgRail.update(bgRows, v.paperKey);
@@ -954,7 +1055,7 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
     earlierBar.hidden = !v.hasMoreHistory || !!activeFilter;
 
     const warning =
-      v.runtimeMode && v.runtimeMode !== "approval-required" ? `Mode changed in T3 · ${v.runtimeMode}` : "";
+      v.runtimeMode && v.runtimeMode !== RUNTIME_MODE ? `Mode changed in T3 · ${v.runtimeMode}` : "";
     statusDetail.textContent = statusDetail.title = v.detail || warning || v.blockedReason || "";
     syncSendButton();
 
@@ -984,6 +1085,7 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
       v.anchors.map((a) => [a.id, a.state, a.label, a.color ?? "", a.rowKeys.length]),
       v.marks.map((m) => [m.id, m.state, m.rowKey, m.ref.annotationKey ?? ""]),
       v.blockedReason,
+      openReviewCount,
       [...v.meta.values()].map((m) => [
         m.key,
         m.pending,
@@ -992,6 +1094,11 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
         m.anchorIds,
         m.sentContext ?? "",
         m.marksPendingStream ?? false,
+        m.rewind?.laterTurns ?? -1,
+        m.notePendingStream ?? false,
+        m.noteProposal ? proposalSig(m.noteProposal) : "",
+        m.noteProposal ? (sentNotes.get(noteKey(m.key, m.noteProposal))?.id ?? "") : "",
+        m.noteProposal ? sendingNotes.has(noteKey(m.key, m.noteProposal)) : false,
         m.attribution?.driver ?? "",
         m.attribution?.model ?? "",
         m.attribution?.effort ?? "",
@@ -1036,6 +1143,13 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
     feed.clear();
     earlierBar.hidden = true;
     filterBar.update(null, 0, null);
+    notebookMatches = [];
+    openReviewCount = 0;
+    reviewCountEpoch = 0;
+    sentNotes.clear();
+    sendingNotes.clear();
+    lastNoteRef = null;
+    notebookEcho.update([]);
     agentMarksPopover.reset();
     figuresPopover.close(false);
     figuresPopover.setAvailable(false);
@@ -1087,6 +1201,21 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
       markCount: 0,
     });
     const gen = generation;
+    lastNoteRef = ref;
+    if (port.lookupNotebook) {
+      // The vault may be offline or missing: a failed lookup just leaves the echo bar hidden.
+      const countEpoch = reviewCountEpoch;
+      void port.lookupNotebook(ref).then(
+        (res) => {
+          if (generation !== gen || !res) return;
+          notebookMatches = res.matches;
+          if (reviewCountEpoch === countEpoch) openReviewCount = res.openReviewCount;
+          notebookEcho.update(notebookMatches);
+          if (view) paint(view, true);
+        },
+        () => {},
+      );
+    }
     void port
       .acquire(ref)
       .then((paper) => {

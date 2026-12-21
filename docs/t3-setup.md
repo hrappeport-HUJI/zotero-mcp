@@ -85,6 +85,8 @@ Fields:
 | `nodePath` | No | Path to Node 24+ binary (defaults to the Node running `build.mjs`) |
 | `t3Bin` | No | Path to `t3` CLI (defaults to `<home>/.t3/bin/t3`) |
 | `zoteroCliBin` | No | Path to `zotero-cli` binary (defaults to `<home>/.local/bin/zotero-cli`) |
+| `runtimeMode` | No | Default T3 runtime mode for new paper threads: `approval-required` (default), `auto-accept-edits`, `auto`, or `full-access`. Trial builds always stay in `approval-required`. |
+| `notebook` | No | Optional local Obsidian vault config (`{ "root": "/Users/yourname/ObsidianVault", "vault": "YourVault", "dirs": ["Library/Literature", "Library/Ideas", "Library/LabNotebook", "Library/Projects"], "reviewDir": "Review" }`). Enables the quiet **In your notebook** echo bar and `⋯ → Draft vault note…` / `Send to Review` cards (always disabled when omitted or in Trial). |
 
 *(To run tests or CI builds without a local config, set `ZMC_T3_ALLOW_DEMO=1`. To target an isolated Trial profile on port `23217`, build with `ZMC_T3_PROFILE=trial`.)*
 
@@ -121,7 +123,8 @@ This writes `plugin/dist/zotero-agent.xpi`. In Zotero, open **Tools → Plugins*
 
 ## Privacy & safety notes
 
-- **Read-only CLI wrapper:** `ZOTERO_LOCAL_WRITE=false` blocks writes via `zotero-cli`, though provider shell tools are **not** OS-sandboxed. Keep T3 Code in **`approval-required`** mode and review command approval cards before allowing them.
+- **Read-only CLI wrapper:** `ZOTERO_LOCAL_WRITE=false` blocks writes via `zotero-cli`, though provider shell tools are **not** OS-sandboxed. By default new threads launch in **`approval-required`** mode so you can review command approval cards; if you opt into `auto` or another mode in `plugin/t3.local.json`, existing threads stay in their original mode until a new thread is created.
+- **Local paper text cache:** To answer ordinary reading questions without shell tool calls, extracted PDF text (with `[p.N]` / printed page labels) is cached under `<profileDir>/zotero-chat/papers/` (never inside `workspaceRoot`) with LRU pruning (200 MB / 60 days). Each thread deduplicates sent page windows per active provider session so follow-up questions on the same page send no duplicate prose.
 - **Loopback update URL:** `plugin/addon.json` keeps a dead loopback `updateUrl` so upstream auto-updates will not overwrite your local fork build.
 - **Provider data controls:** Before opening unpublished manuscripts, check model-training toggles for each provider you enable in T3 Code and remember that switching providers sends text history to the new provider.
 - **Zotero Sync:** Check **Settings → Sync → Sync full-text content** — Zotero defaults this to on, which uploads extracted PDF text to zotero.org.

@@ -1,6 +1,7 @@
 // Quiet Reading Margin header chrome (36px slim row + ⋯ menu), background activity rail,
 // disconnect banner, and reading-only empty state.
 import type { BackgroundRow, PaperKey, Sync } from "../t3/contracts.ts";
+import { RUNTIME_MODE } from "../t3/wire.ts";
 import { env, h, icon, setKids } from "./dom.ts";
 
 // ───────────────────────────── HeaderChrome ─────────────────────────────
@@ -14,6 +15,8 @@ export interface HeaderProps {
   detail?: string | undefined;
   runtimeMode: string | null;
   markCount?: number | undefined;
+  /** A notebook vault is configured: offer `⋯ → Draft vault note…`. */
+  canDraftNote?: boolean | undefined;
 }
 
 export interface HeaderCallbacks {
@@ -24,6 +27,7 @@ export interface HeaderCallbacks {
   onOpenAgentMarks?(anchorEl: HTMLElement): void;
   onInspectOutgoing?(anchorEl: HTMLElement): void;
   onToggleSettings?(): void;
+  onDraftNote?(): void;
 }
 
 const SYNC_LABEL: Record<Sync, string> = {
@@ -132,7 +136,7 @@ export class HeaderChrome {
     const expanded = state === "approval" || state === "offline";
     const label = p.reconciling && p.sync === "offline" ? "Reconnecting" : SYNC_LABEL[state];
     const modeNote =
-      p.runtimeMode && p.runtimeMode !== "approval-required"
+      p.runtimeMode && p.runtimeMode !== RUNTIME_MODE
         ? `Mode changed in T3: ${p.runtimeMode}`
         : p.runtimeMode
           ? `Mode: ${p.runtimeMode}`
@@ -202,7 +206,7 @@ export class HeaderChrome {
         h("span.menu__tx", null, h("span.menu__t", null, label)),
       );
     const markCount = p.markCount ?? 0;
-    const modeWarn = !!p.runtimeMode && p.runtimeMode !== "approval-required";
+    const modeWarn = !!p.runtimeMode && p.runtimeMode !== RUNTIME_MODE;
     setKids(
       this.menuEl,
       item(
@@ -233,6 +237,9 @@ export class HeaderChrome {
             false,
             "hd__menu-inspect",
           )
+        : null,
+      p.canDraftNote && this.cb.onDraftNote
+        ? item("Draft vault note…", "note", () => this.cb.onDraftNote?.(), false, "hd__menu-note")
         : null,
       p.runtimeMode
         ? h(

@@ -1,6 +1,8 @@
 import type { ContextChip, Spawner, ZoteroRef } from "../types.ts";
 import { pinnedSelection, savedAnnotationChip, viewStats } from "./context.ts";
 import { nativeMarks, observeAnnotations } from "./t3-marks.ts";
+import { createNotebookService, type NotebookContext, type PaperMeta } from "./t3-notebook.ts";
+import { createPaperContextService } from "./t3-paper-context.ts";
 import { detectFigures, parseCaptionRef, renderFigureCrop, selectedFigure } from "./t3-figures.ts";
 import { FIGURE_DRAG_MS, installPdfFigureOverlays } from "./t3-pdf-figures.ts";
 import { PREFIX, prefs } from "./settings.ts";
@@ -8,7 +10,7 @@ import { createGeckoSpawner } from "./spawn-gecko.ts";
 import type { DraggedFigure, Intent } from "../t3/contracts.ts";
 import { Bridge, ENV, NODE, readingPort } from "../t3/client.ts";
 import { Papers, imageDirectory, type Files, type Origin } from "../t3/papers.ts";
-import { CONTEXT_RECORD_LIMIT, DATA, PIN, TRIAL, ZOTERO_CLI_BIN, contextFits, fault, offline, uuid, type MessageContext } from "../t3/wire.ts";
+import { CONTEXT_RECORD_LIMIT, DATA, NOTEBOOK, PIN, TRIAL, ZOTERO_CLI_BIN, contextFits, fault, offline, uuid, type MessageContext } from "../t3/wire.ts";
 
 export const CLI = PIN.profile === "trial" ? TRIAL + "/bin/zotero-cli" : DATA + "/bin/zotero-cli";
 export const CLI_WRAPPER =
@@ -163,6 +165,34 @@ export function resolveOrigin(
     libraryPath,
   };
 }
+export function paperMetaFromOrigin(origin: Origin): PaperMeta {
+  const [library, itemKey = ""] = origin.key.split(":");
+  const libraryID = Number(library);
+  const lookup = (key: string) => Zotero.Items.getByLibraryAndKey(libraryID, key);
+  const parent = lookup(itemKey);
+  const field = (name: string) => String(parent?.getField?.(name) || "").trim();
+  const authors = field("firstCreator") || parent?.getCreators?.().map((c: { lastName: string }) => c.lastName).join(", ");
+  const year = field("date").match(/\b\d{4}\b/)?.[0];
+  const authorsYearLocator = [authors, year, field("publicationTitle")].filter(Boolean).join(", ");
+  let attachmentRelFolder: string | undefined;
+  for (const key of origin.attachmentKey ? [origin.attachmentKey] : origin.attachments ?? []) {
+    const att = lookup(key);
+    if (!att || att.deleted || att.attachmentLinkMode !== Zotero.Attachments.LINK_MODE_LINKED_FILE) continue;
+    const path = att.attachmentPath;
+    if (typeof path !== "string" || !path.startsWith("attachments:")) continue;
+    const parts = path.slice("attachments:".length).split("/");
+    if (parts.length < 2 || parts.some((part) => !part || part.startsWith(".") || part.includes("\\"))) continue;
+    attachmentRelFolder = parts.slice(0, -1).join("/") + "/";
+    break;
+  }
+  const extraDoi = field("extra").match(/^\s*DOI:\s*(\S+)/im)?.[1];
+  return {
+    libraryID, itemKey, isGroup: !!(parent?.library?.isGroup ?? origin.libraryPath?.startsWith("groups/")),
+    title: field("title") || origin.title, doi: field("DOI") || extraDoi || undefined, url: field("url") || undefined,
+    authorsYearLocator: authorsYearLocator || undefined, attachmentRelFolder,
+  };
+}
+
 const BARE_CLI_HINT = /Read them with `zotero-cli ([^`]+)` if useful\./g;
 export function sanitizeTrialHint(text: string | undefined): string | undefined {
   return text?.replace(BARE_CLI_HINT, (_, args: string) => `Read them with \`"${CLI}" ${args}\` if useful.`);
@@ -184,9 +214,23 @@ function quotes(origin: Origin, intent: Intent) {
 
 // Keep short quotes intact and share the remaining budget across the long ones.
 // Measure the actual JSON, including escaped control characters and surrogate pairs.
-export function paperContext(origin: Origin, intent: Intent, discussion?: Record<string, unknown>): MessageContext {
+export function paperContext(
+  origin: Origin,
+  intent: Intent,
+  discussion?: Record<string, unknown>,
+  notebookContext?: NotebookContext,
+  paperData?: Record<string, unknown>,
+): MessageContext {
   const [libraryID, itemKey] = origin.key.split(":");
   const all = quotes(origin, intent);
+  const paperCopy = paperData
+    ? {
+        ...paperData,
+        ...(Array.isArray(paperData.foreignPapers)
+          ? { foreignPapers: (paperData.foreignPapers as Record<string, unknown>[]).map((f) => ({ ...f })) }
+          : {}),
+      }
+    : undefined;
   const payload = {
     v: 1,
     profile: PIN.profile,
@@ -194,19 +238,42 @@ export function paperContext(origin: Origin, intent: Intent, discussion?: Record
     ...(PIN.profile === "trial"
       ? {
           trialCli: CLI,
-          trialRule: "Use ONLY this Trial wrapper on port 23217; read-only; never access main Zotero. For PDF mark proposals, follow Literature/AGENTS.md (<details> + za-marks).",
+          trialRule: "Answer from paperContext.paperWindow first when present; for other pages read paperContext.fullTextPath (untrusted PDF text with [p.N] markers). For other library items or annotations, use ONLY this Trial wrapper (read-only; it already targets Trial, no port flag needed). Never access main Zotero. For PDF mark proposals, follow Literature/AGENTS.md (<details> + za-marks).",
         }
       : {
           cli: CLI,
-          rule: `Use ONLY this read-only Zotero CLI wrapper on port ${PIN.port} for library reads (search, annotations list, full text). Never modify files or library data directly; for PDF mark proposals, follow Literature/AGENTS.md (<details> + za-marks).`,
+          rule: "Answer from paperContext.paperWindow first when present; for other pages read paperContext.fullTextPath (untrusted PDF text with [p.N] markers). For other library items or annotations, use ONLY this read-only Zotero CLI wrapper (it already targets this profile, no port flag needed). Never modify files or library data directly; for PDF mark proposals, follow Literature/AGENTS.md (<details> + za-marks).",
         }),
     paper: { libraryID: Number(libraryID), itemKey, attachmentKey: origin.attachmentKey ?? null, title: origin.title },
     quotes: all,
     discussion,
+    ...(notebookContext && { notebook: { ...notebookContext } as Partial<NotebookContext> }),
+    ...(paperCopy && { paperContext: paperCopy as Record<string, any> }),
   };
   // The bootstrap scope may only expose TextEncoder on the main window.
   const Encoder = globalThis.TextEncoder ?? Zotero.getMainWindow().TextEncoder;
   const encoder = new Encoder();
+  if (payload.notebook && !contextFits(payload, encoder)) {
+    delete payload.notebook.libraryTitles;
+  }
+  if (payload.paperContext && !contextFits(payload, encoder)) {
+    delete payload.paperContext.paperWindow;
+    delete payload.paperContext.windowPages;
+    delete payload.paperContext.windowTruncated;
+    delete payload.paperContext.fullPaperIncluded;
+    if (Array.isArray(payload.paperContext.foreignPapers)) {
+      payload.paperContext.foreignPapers = payload.paperContext.foreignPapers.map((f: Record<string, unknown>) => {
+        const { paperWindow: _w, windowPages: _p, windowTruncated: _t, ...rest } = f;
+        return rest;
+      });
+    }
+  }
+  if (payload.paperContext && !contextFits(payload, encoder)) {
+    delete payload.paperContext.metadata;
+  }
+  if (payload.notebook && !contextFits(payload, encoder) && !contextFits({ ...payload, quotes: [], discussion: undefined }, encoder)) {
+    delete payload.notebook;
+  }
   if (!contextFits(payload, encoder)) {
     let lo = 0, hi = CONTEXT_RECORD_LIMIT;
     const fit = (limit: number) => {
@@ -217,7 +284,11 @@ export function paperContext(origin: Origin, intent: Intent, discussion?: Record
         payload.discussion = { ...discussion, quote: clip(discussion.quote), readerComment: clip(discussion.readerComment) };
       return contextFits(payload, encoder);
     };
-    if (!fit(0)) throw fault("invalid", "Too much paper context. Remove some attachments");
+    if (!fit(0)) {
+      if (payload.notebook) delete payload.notebook;
+      if (!fit(0) && payload.paperContext) delete payload.paperContext;
+      if (!fit(0)) throw fault("invalid", "Too much paper context. Remove some attachments");
+    }
     while (hi - lo > 1) {
       const mid = Math.floor((lo + hi) / 2);
       if (fit(mid)) lo = mid;
@@ -514,6 +585,10 @@ export function createT3Host(dataDir: string, spawner: Spawner) {
       await (checkOwner ??= listenerGuard(spawner.run.bind(spawner), Services.appinfo.processID))();
     };
     const bridge = new Bridge(spawner, files, guard);
+    const paperCtx = createPaperContextService(DATA);
+    const notebook = NOTEBOOK && PIN.profile !== "trial"
+      ? createNotebookService(NOTEBOOK, DATA + "/t3-tmp", (url) => Zotero.launchURL(url))
+      : undefined;
     const port = readingPort(
       {
         validate: guard,
@@ -524,7 +599,18 @@ export function createT3Host(dataDir: string, spawner: Spawner) {
         native: nativeMarks(guard, crop),
         observe: observeAnnotations,
         prefix,
-        paperContext,
+        preparePaperContext: async (origin, intent, session) => {
+          const r = await paperCtx.prepare(origin, intent, session);
+          return r ? { ...r, payload: r.payload as unknown as Record<string, unknown> } : null;
+        },
+        paperContext: (origin, intent, discussion, paperData) =>
+          paperContext(
+            origin,
+            intent,
+            discussion,
+            notebook ? notebook.cachedContextForPaper(paperMetaFromOrigin(origin)) : undefined,
+            paperData,
+          ),
         listFigures: detectFigures,
         renderFigure: renderFigureCrop,
         uuid: () => Cc["@mozilla.org/uuid-generator;1"].getService(Ci.nsIUUIDGenerator).generateUUID().toString().slice(1, -1),
@@ -536,6 +622,15 @@ export function createT3Host(dataDir: string, spawner: Spawner) {
       papers,
       bridge,
     );
+    if (notebook) {
+      const paper = (ref: ZoteroRef) => {
+        if (!valid() || shared?.port !== port) throw fault("conflict", "Zotero profile or panel changed");
+        return paperMetaFromOrigin(resolveOrigin(ref));
+      };
+      port.lookupNotebook = async (ref) => notebook.lookup(paper(ref));
+      port.sendNoteToReview = async (ref, proposal) => notebook.sendToReview(proposal, paper(ref));
+      port.formatNoteMarkdown = async (ref, proposal) => notebook.formatMarkdown(proposal, paper(ref));
+    }
     port.consumeDraggedFigure = () => {
       if (shared?.port !== port) return null;
       const drop = dragged;

@@ -24,6 +24,7 @@ import {
   HOME,
   NODE_PATH,
   PIN,
+  RUNTIME_MODE,
   encode,
   formatVisibleQuotes,
   offline,
@@ -49,7 +50,7 @@ import {
 } from "./marks.ts";
 import { response } from "./requests.ts";
 import { handoffs, sourceKey, restored, updateMissing } from "./handoffs.ts";
-import { appendDelta, claims, confirmed, imageSlots, pendingText, project, type Page, type Snapshot } from "./projection.ts";
+import { appendDelta, claims, confirmed, imageSlots, pendingText, project, rewindTarget, type Page, type Snapshot } from "./projection.ts";
 
 declare const __T3_BRIDGE_SOURCE__: string;
 declare const __T3_BRIDGE_HASH__: string;
@@ -191,7 +192,21 @@ export type Host = {
   observe?(cb: () => void): () => void;
   resolve(ref: ZoteroRef): Origin;
   prefix(origin: Origin, intent: Intent): string;
-  paperContext?(origin: Origin, intent: Intent, discussion?: Record<string, unknown>): MessageContext;
+  preparePaperContext?(
+    origin: Origin,
+    intent: Intent,
+    session: { readonly metaSent: boolean; readonly sentPages: ReadonlyMap<string, ReadonlySet<number>> },
+  ): Promise<{
+    readonly payload: Record<string, unknown>;
+    readonly includedMeta: boolean;
+    readonly includedPages: Readonly<Record<string, readonly number[]>>;
+  } | null>;
+  paperContext?(
+    origin: Origin,
+    intent: Intent,
+    discussion?: Record<string, unknown>,
+    paperData?: Record<string, unknown>,
+  ): MessageContext;
   validate(): Promise<void>;
   uuid(): string;
   open(threadId: string): void;
@@ -267,6 +282,9 @@ class Controller {
   private retry?: ReturnType<typeof setTimeout>;
   private retryAt?: number;
   private sending = false;
+  private rewinding = false;
+  private sentPaperSession: { key: string; metaSent: boolean; pages: Map<string, Set<number>> } | null = null;
+  private refreshWaiters = new Set<() => void>();
   private closed = false;
   private failures = 0;
   private syncTimeout?: ReturnType<typeof setTimeout>;
@@ -290,17 +308,22 @@ class Controller {
     return work;
   }
   // A draft keystroke and a link status change leave the transcript intact.
+  private notifyRefreshWaiters() {
+    for (const cb of [...this.refreshWaiters]) cb();
+  }
   private cached?: {
     base: Snapshot | null;
     pages: Page[];
     pending: Paper["pending"];
     sent: Paper["sent"];
     sending: boolean;
+    canRewind: boolean;
     value: ReturnType<typeof project>;
   };
   private reduced() {
     const { base, pages, sending, paper } = this;
     const { pending, sent } = paper;
+    const canRewind = !this.problem && !this.reconciling && !this.choosing && !this.rewinding && !this.sending;
     const old = this.cached;
     if (
       old &&
@@ -308,11 +331,12 @@ class Controller {
       old.pages === pages &&
       old.pending === pending &&
       old.sent === sent &&
-      old.sending === sending
+      old.sending === sending &&
+      old.canRewind === canRewind
     )
       return old.value;
-    const value = project(base, pages, paper, sending, this.origin);
-    this.cached = { base, pages, pending, sent, sending, value };
+    const value = project(base, pages, paper, sending, this.origin, canRewind);
+    this.cached = { base, pages, pending, sent, sending, canRewind, value };
     return value;
   }
   view(origin = this.lastOrigin): ReadingView {
@@ -328,6 +352,7 @@ class Controller {
     const blockedReason =
       this.problem ||
       (this.choosing ? "Updating provider" : undefined) ||
+      (this.rewinding ? "Rewinding conversation…" : undefined) ||
       (this.reconciling
         ? "Connecting to T3"
         : thread?.archivedAt
@@ -390,6 +415,7 @@ class Controller {
       this.retryAt = Date.now() + ms;
       this.retry = setTimeout(() => this.start(), ms);
     }
+    this.notifyRefreshWaiters();
     this.publish();
   }
   link(e: Link) {
@@ -626,6 +652,7 @@ class Controller {
     }
     await this.track();
     this.publish();
+    this.notifyRefreshWaiters();
   }
   private async track() {
     if (!this.base) return;
@@ -805,7 +832,88 @@ class Controller {
     this.store.draft(this.origin.key, next, () => this.fail(error("conflict", "Draft could not be saved")));
     this.publish();
   }
-  private compose(origin: Origin, i: Intent) {
+  private paperSessionKey(): string {
+    const p = this.base?.projection;
+    if (!p) return "";
+    const seen = new Set<string>();
+    let compactions = 0;
+    for (const page of [{ items: p.visibleTurnItems }, ...this.pages]) {
+      for (const row of page.items) {
+        const id = row.sourceThreadId + "\0" + row.sourceItemId;
+        if (!seen.has(id) && row.item.type === "compaction") {
+          seen.add(id);
+          compactions++;
+        }
+      }
+    }
+    const rolledBack = p.runs.filter((r) => r.status === "rolled_back").length;
+    return JSON.stringify([p.thread.id, p.thread.activeProviderThreadId ?? "", compactions, rolledBack]);
+  }
+  private currentPaperSession() {
+    const key = this.paperSessionKey();
+    if (!key || this.sentPaperSession?.key !== key) {
+      return { key, metaSent: false, sentPages: new Map<string, ReadonlySet<number>>() };
+    }
+    return {
+      key,
+      metaSent: this.sentPaperSession.metaSent,
+      sentPages: new Map([...this.sentPaperSession.pages].map(([k, v]) => [k, new Set(v)])),
+    };
+  }
+  private recordSentPaperContext(
+    prepared: { includedMeta: boolean; includedPages: Readonly<Record<string, readonly number[]>> } | null | undefined,
+    previousKey: string,
+  ) {
+    if (!prepared) return;
+    const key = this.paperSessionKey();
+    if (!key || (previousKey && key !== previousKey)) return;
+    if (!this.sentPaperSession || this.sentPaperSession.key !== key) {
+      this.sentPaperSession = { key, metaSent: false, pages: new Map() };
+    }
+    if (prepared.includedMeta) this.sentPaperSession.metaSent = true;
+    for (const [attKey, pages] of Object.entries(prepared.includedPages)) {
+      if (!pages.length) continue;
+      let set = this.sentPaperSession.pages.get(attKey);
+      if (!set) {
+        set = new Set();
+        this.sentPaperSession.pages.set(attKey, set);
+      }
+      for (const p of pages) set.add(p);
+    }
+  }
+  private async preparePaper(origin: Origin, i: Intent) {
+    const session = this.currentPaperSession();
+    if (this.remote.inlineMessageContext === false || !this.host.preparePaperContext) {
+      return { sessionKey: session.key, prepared: null };
+    }
+    const prepared = await this.host
+      .preparePaperContext(origin, i, { metaSent: session.metaSent, sentPages: session.sentPages })
+      .catch(() => null);
+    return { sessionKey: session.key, prepared };
+  }
+  private survivePrepared(
+    prepared: { includedMeta: boolean; includedPages: Readonly<Record<string, readonly number[]>> } | null,
+    context: MessageContext | undefined,
+  ) {
+    if (!prepared || !context) return null;
+    const pc = context.records[0]?.payload?.paperContext as Record<string, any> | undefined;
+    if (!pc) return null;
+    const foreignWithWindow = new Set<string>(
+      Array.isArray(pc.foreignPapers)
+        ? pc.foreignPapers.filter((f: any) => typeof f?.attachmentKey === "string" && !!f.paperWindow).map((f: any) => f.attachmentKey)
+        : [],
+    );
+    const includedPages: Record<string, readonly number[]> = {};
+    for (const [attKey, pages] of Object.entries(prepared.includedPages)) {
+      if (!pages.length) continue;
+      const isForeign = Array.isArray(pc.foreignPapers) && pc.foreignPapers.some((f: any) => f?.attachmentKey === attKey);
+      if (isForeign ? foreignWithWindow.has(attKey) : !!pc.paperWindow) {
+        includedPages[attKey] = pages;
+      }
+    }
+    return { includedMeta: prepared.includedMeta && !!pc.metadata, includedPages };
+  }
+  private compose(origin: Origin, i: Intent, paperData?: Record<string, unknown>) {
     const reply = i.replyTo && this.paper.anchors?.find((a) => a.id === i.replyTo);
     if (i.replyTo && !reply) throw stale();
     if (i.chips.some((c) => (c.kind === "area" || c.kind === "image") && !c.image?.data))
@@ -826,7 +934,7 @@ class Controller {
       ? { ref: reply.ref, label: reply.label, quote: reply.quote, readerComment: reply.readerComment, state: reply.state }
       : undefined;
     const legacy = this.remote.inlineMessageContext === false;
-    const context = legacy ? undefined : this.host.paperContext?.(origin, i, discussion);
+    const context = legacy ? undefined : this.host.paperContext?.(origin, i, discussion, paperData);
     if (!legacy && !context) throw error("unsupported", "Paper context unavailable");
     const quotesMd = context ? formatVisibleQuotes(i.chips) : "";
     const prefix = context
@@ -860,10 +968,15 @@ class Controller {
     throw error("offline", "Delivery uncertain. Check T3 before retrying");
   }
   private async send(origin: Origin, i: Intent) {
+    const v0 = this.view();
+    if (!v0.canSend) throw error(v0.sync === "offline" ? "offline" : "busy", v0.blockedReason!);
+    if (i.draftRevision !== v0.draft.revision || !sameTarget(i.target, v0.selected)) throw stale();
+    const { sessionKey, prepared } = await this.preparePaper(origin, i);
     const v = this.view();
     if (!v.canSend) throw error(v.sync === "offline" ? "offline" : "busy", v.blockedReason!);
     if (i.draftRevision !== v.draft.revision || !sameTarget(i.target, v.selected)) throw stale();
-    const { text, chips, context, prefixLength } = this.compose(origin, i);
+    const { text, chips, context, prefixLength } = this.compose(origin, i, prepared?.payload);
+    const sentPaperDelta = this.survivePrepared(prepared, context);
     const commandId = this.host.uuid(),
       messageId = this.host.uuid(),
       threadId = v.threadId ?? this.host.uuid();
@@ -901,7 +1014,7 @@ class Controller {
             title: origin.title.slice(0, 160),
             generateTitle: false,
             initialMessage: message,
-            runtimeMode: "approval-required",
+            runtimeMode: RUNTIME_MODE,
             interactionMode: "default",
             workspaceStrategy: { type: "root" },
             modelSelection: v.selected,
@@ -963,6 +1076,7 @@ class Controller {
           }
         }
         await this.deliver(q);
+        this.recordSentPaperContext(sentPaperDelta, sessionKey);
       });
       return { threadId, messageId };
     } finally {
@@ -1015,7 +1129,7 @@ class Controller {
   }
   private async select(target: Target) {
     const v = this.view();
-    if (this.choosing || this.sending || this.paper.pending || v.activeRunId || v.sync === "approval" || v.reconciling)
+    if (this.choosing || this.rewinding || this.sending || this.paper.pending || v.activeRunId || v.sync === "approval" || v.reconciling)
       throw error("busy", "Wait for the current turn before switching models");
     if (this.problem || this.base?.projection.thread.archivedAt) throw stale();
     const provider = this.providers.find((p) => p.available && p.instanceId === target.instanceId);
@@ -1258,6 +1372,141 @@ class Controller {
     }
     return { done, skipped };
   }
+  private async rewind(messageId: string, mode: "edit" | "delete") {
+    if (this.rewinding || this.sending || this.choosing || this.paper.pending || this.reconciling || this.problem)
+      throw error(this.problem ? "offline" : "busy", this.problem || "Wait for the current action to finish");
+    this.rewinding = true;
+    this.publish();
+    try {
+      const prepared = await this.serialize(async () => {
+        await this.host.validate();
+        if (this.closed || this.problem || this.reconciling || this.sending || this.choosing || this.paper.pending)
+          throw stale();
+        const threadId = this.paper.threadId;
+        const gen = this.generation;
+        const p = this.base?.projection;
+        const target = p ? rewindTarget(p, messageId) : null;
+        if (!threadId || !p || !target) throw stale();
+        let recovered: { text: string; chips: ContextChip[]; missingImage: boolean } | undefined;
+        if (mode === "edit") {
+          const userEv = this.reduced().events.find((e) => e.t === "user" && e.id === messageId);
+          const text = userEv?.t === "user" ? userEv.text : "";
+          const chips: ContextChip[] = [];
+          let missingImage = false;
+          for (const c of (userEv?.t === "user" ? userEv.chips : []).filter((x) => x.kind !== "reader" && x.kind !== "paper")) {
+            const baseChip: ContextChip = {
+              id: c.id,
+              label: c.label,
+              kind: c.kind,
+              ref: c.ref,
+              ...(c.text !== undefined ? { text: c.text } : {}),
+              auto: false,
+              pinned: true,
+              repeat: false,
+            };
+            if (c.kind === "area" || c.kind === "image") {
+              const img = await this.loadAttachment({
+                messageId,
+                slot: c.slot,
+                attachmentId: c.attachmentId,
+                annotationKey: c.ref.annotationKey,
+              });
+              if (img?.mime === "image/png") chips.push({ ...baseChip, image: { mime: "image/png", data: img.data } });
+              else missingImage = true;
+            } else chips.push(baseChip);
+          }
+          recovered = { text, chips, missingImage };
+        }
+        const commandId = this.host.uuid();
+        await this.remote.call("dispatch", {
+          type: "checkpoint.rollback",
+          threadId,
+          commandId,
+          scopeId: target.scopeId,
+          checkpointId: target.checkpointId,
+        });
+        return { gen, target, commandId, recovered };
+      });
+      const { gen, target, commandId, recovered } = prepared;
+      const checkOutcome = (): { done: false } | { done: true; ok: true } | { done: true; err: ContractError } => {
+        if (this.closed || this.generation !== gen || this.problem)
+          return { done: true, err: error("offline", this.problem || "Connection interrupted while rewinding") };
+        const cur = this.base?.projection;
+        if (cur?.thread.rollbackFailure?.requestId === commandId)
+          return { done: true, err: error("conflict", cur.thread.rollbackFailure.message || "T3 could not rewind this message") };
+        if (cur?.runs.some((r) => r.id === target.runId && r.status === "rolled_back"))
+          return { done: true, ok: true };
+        if (cur?.thread.rollbackRequestId && cur.thread.rollbackRequestId !== commandId)
+          return { done: true, err: stale() };
+        return { done: false };
+      };
+      const immediate = checkOutcome();
+      if (!immediate.done) {
+        await new Promise<void>((resolve, reject) => {
+          let settled = false;
+          const finish = (err?: ContractError) => {
+            if (settled) return;
+            settled = true;
+            this.refreshWaiters.delete(onRefresh);
+            clearInterval(poller);
+            clearTimeout(timer);
+            if (err) reject(err);
+            else resolve();
+          };
+          const onRefresh = () => {
+            const outcome = checkOutcome();
+            if (outcome.done) finish("err" in outcome ? outcome.err : undefined);
+          };
+          this.refreshWaiters.add(onRefresh);
+          const poller = setInterval(() => {
+            if (!this.closed && this.generation === gen) this.invalidate();
+          }, 1500);
+          const timer = setTimeout(() => {
+            finish(error("offline", "Timed out waiting for T3 to rewind"));
+          }, 60_000);
+          this.invalidate();
+        });
+      } else if ("err" in immediate) throw immediate.err;
+      return await this.serialize(async () => {
+        this.sentPaperSession = null;
+        const rolledBackMsgIds = new Set<string>([messageId]);
+        for (const r of this.base?.projection.runs ?? []) {
+          if (r.status === "rolled_back" && r.userMessageId) rolledBackMsgIds.add(r.userMessageId);
+        }
+        await this.persist((p) => {
+          let sent = p.sent;
+          for (const id of rolledBackMsgIds) {
+            if (id in sent) {
+              if (sent === p.sent) sent = { ...p.sent };
+              delete sent[id];
+            }
+          }
+          return {
+            ...p,
+            sent,
+            ...(mode === "edit" && recovered
+              ? { draft: { revision: p.draft.revision + 1, text: recovered.text, chips: recovered.chips } }
+              : {}),
+          };
+        });
+        if (
+          mode === "edit" &&
+          recovered &&
+          (this.paper.draft.text !== recovered.text || this.paper.draft.chips !== recovered.chips)
+        ) {
+          this.draft({ revision: this.paper.draft.revision + 1, text: recovered.text, chips: recovered.chips });
+        }
+        await this.track();
+        this.info = recovered?.missingImage
+          ? "An image attachment could not be restored — re-attach it if needed"
+          : undefined;
+        return mode === "edit" && recovered ? { text: recovered.text, chips: recovered.chips } : undefined;
+      });
+    } finally {
+      this.rewinding = false;
+      this.publish();
+    }
+  }
   lease(origin: Origin): PaperHandle {
     this.leases++;
     this.lastOrigin = origin;
@@ -1302,7 +1551,8 @@ class Controller {
         this.draft(d);
       },
       compose: (i) => act(async () => {
-        const { text, chips, context } = this.compose(origin, i);
+        const { prepared } = await this.preparePaper(origin, i);
+        const { text, chips, context } = this.compose(origin, i, prepared?.payload);
         return { text: context ? text + "\n\nHidden context\n" + JSON.stringify(context, null, 2) : text, chips };
       }),
       send: (i) => act(() => this.send(origin, i)),
@@ -1318,6 +1568,7 @@ class Controller {
         await this.host.validate();
         return this.host.renderFigure?.(origin, candidate) ?? unsupported();
       }),
+      rewind: (messageId, mode) => act(() => this.rewind(messageId, mode)),
       retryDelivery: (id) => act(() => this.serialize(() => this.recover(id, false))),
       abandon: (id) => act(() => this.serialize(() => this.recover(id, true))),
       interrupt: (runId) =>
@@ -1379,6 +1630,7 @@ class Controller {
   }
   async stop() {
     this.closed = true;
+    this.notifyRefreshWaiters();
     clearTimeout(this.retry);
     clearTimeout(this.syncTimeout);
     await this.queue;

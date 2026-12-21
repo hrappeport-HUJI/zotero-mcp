@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { blank, type Paper } from "../../src/t3/papers.ts";
-import { confirmed, project, rowKey, visible, type Row, type Snapshot } from "../../src/t3/projection.ts";
+import { confirmed, project, rewindTarget, rowKey, visible, type Projection, type Row, type Snapshot } from "../../src/t3/projection.ts";
 import { requestCard, response } from "../../src/t3/requests.ts";
 import { handoffs } from "../../src/t3/handoffs.ts";
 import { PIN } from "../../src/t3/wire.ts";
@@ -609,5 +609,174 @@ test("a rejected complete marks block leaves a hint and preserves the original a
     assert.equal(answer.item.text, raw);
     answer.item.streaming = true;
     assert.equal(project(s, [], blank(), false, o).events.find((e) => e.t === "text")!.delta, "Answer");
+  }
+});
+
+function rewindFixture(): Projection {
+  return {
+    thread: {
+      id: "T",
+      projectId: PIN.projectId,
+      title: "Paper",
+      runtimeMode: "approval-required",
+      modelSelection: { instanceId: "codex_1", model: "gpt" },
+      activeProviderThreadId: "PT1",
+    },
+    visibleTurnItems: [
+      { sourceThreadId: "T", sourceItemId: "u1", position: 0, item: { id: "u1", type: "user_message", messageId: "M1", runId: "R1", text: "First", status: "completed", updatedAt: at } },
+      { sourceThreadId: "T", sourceItemId: "a1", position: 1, item: { id: "a1", type: "assistant_message", messageId: "A1", runId: "R1", text: "One", status: "completed", updatedAt: at } },
+      { sourceThreadId: "T", sourceItemId: "u2", position: 2, item: { id: "u2", type: "user_message", messageId: "M2", runId: "R2", text: "Second", status: "completed", updatedAt: at } },
+      { sourceThreadId: "T", sourceItemId: "a2", position: 3, item: { id: "a2", type: "assistant_message", messageId: "A2", runId: "R2", text: "Two", status: "completed", updatedAt: at } },
+    ],
+    messages: [],
+    runs: [
+      { id: "R1", ordinal: 1, status: "completed", userMessageId: "M1", activeAttemptId: "ATT1" },
+      { id: "R2", ordinal: 2, status: "completed", userMessageId: "M2", activeAttemptId: "ATT2" },
+    ],
+    runtimeRequests: [],
+    providerThreads: [{ id: "PT1", driver: "codex", providerInstanceId: "codex_1", providerSessionId: "sess-1" }],
+    attempts: [
+      { id: "ATT1", runId: "R1", providerThreadId: "PT1", providerTurnId: "TURN1" },
+      { id: "ATT2", runId: "R2", providerThreadId: "PT1", providerTurnId: "TURN2" },
+    ],
+    providerTurns: [
+      { id: "TURN1", runAttemptId: "ATT1", providerThreadId: "PT1", model: "gpt" },
+      { id: "TURN2", runAttemptId: "ATT2", providerThreadId: "PT1", model: "gpt" },
+    ],
+    checkpointScopes: [{ id: "S0", repositoryPath: null, kind: "root_run" }],
+    checkpoints: [
+      { id: "CP0", scopeId: "S0", ordinalWithinScope: 0, appRunOrdinal: null, status: "missing" },
+      { id: "CP1", scopeId: "S0", ordinalWithinScope: 1, appRunOrdinal: 1, status: "missing" },
+      { id: "CP2", scopeId: "S0", ordinalWithinScope: 2, appRunOrdinal: 2, status: "missing" },
+    ],
+  };
+}
+
+test("rewindTarget enforces T3 rollback preconditions across non-git checkpoints, switches, and conversationOnly", () => {
+  const p = rewindFixture();
+  assert.deepEqual(rewindTarget(p, "M1"), { runId: "R1", scopeId: "S0", checkpointId: "CP0", targetOrdinal: 0, laterTurns: 1 });
+  assert.deepEqual(rewindTarget(p, "M2"), { runId: "R2", scopeId: "S0", checkpointId: "CP1", targetOrdinal: 1, laterTurns: 0 });
+
+  // Provider switch: rewinding to ordinal 0 (whole thread) stays eligible when activeProviderThread matches modelSelection
+  const switched = rewindFixture();
+  switched.providerThreads!.push({ id: "PT2", driver: "claudeAgent", providerInstanceId: "claude_1", providerSessionId: "sess-2" });
+  switched.thread.activeProviderThreadId = "PT2";
+  switched.thread.modelSelection = { instanceId: "claude_1", model: "sonnet" };
+  assert.deepEqual(rewindTarget(switched, "M1"), { runId: "R1", scopeId: "S0", checkpointId: "CP0", targetOrdinal: 0, laterTurns: 1 });
+  assert.equal(rewindTarget(switched, "M2"), null);
+
+  // Rejections
+  const working = rewindFixture();
+  working.runs[1]!.status = "running";
+  assert.equal(rewindTarget(working, "M1"), null);
+
+  const pendingReq = rewindFixture();
+  pendingReq.runtimeRequests.push({ id: "REQ1", status: "pending" });
+  assert.equal(rewindTarget(pendingReq, "M2"), null);
+
+  const archived = rewindFixture();
+  archived.thread.archivedAt = at;
+  assert.equal(rewindTarget(archived, "M2"), null);
+
+  const stale = rewindFixture();
+  stale.checkpoints![1]!.status = "stale";
+  assert.equal(rewindTarget(stale, "M2"), null);
+
+  const repoScope = rewindFixture();
+  repoScope.checkpointScopes![0]!.repositoryPath = "/tmp/repo";
+  assert.equal(rewindTarget(repoScope, "M2"), null);
+
+  const mismatchInst = rewindFixture();
+  mismatchInst.thread.modelSelection = { instanceId: "other", model: "gpt" };
+  assert.equal(rewindTarget(mismatchInst, "M2"), null);
+
+  const noSession = rewindFixture();
+  noSession.providerThreads![0]!.providerSessionId = null;
+  assert.equal(rewindTarget(noSession, "M2"), null);
+
+  const convOnly = rewindFixture();
+  convOnly.checkpoints![1]!.conversationOnly = true;
+  assert.equal(rewindTarget(convOnly, "M2"), null);
+  convOnly.runs[1]!.contextHandoffId = "H1";
+  convOnly.contextHandoffs = [{ id: "H1", targetRunId: "R2", delivery: { status: "inline" } }];
+  assert.deepEqual(rewindTarget(convOnly, "M2")?.checkpointId, "CP1");
+});
+
+test("project populates meta.rewind only when eligible and suppresses when canRewind is false or pending exists", () => {
+  const s: Snapshot = { snapshotSequence: 1, hasMoreHistory: false, historyCursor: null, projection: rewindFixture() };
+  const idle = project(s, [], blank(), false, undefined, true);
+  assert.deepEqual(idle.meta.get("M1")?.rewind, { laterTurns: 1 });
+  assert.deepEqual(idle.meta.get("M2")?.rewind, { laterTurns: 0 });
+  assert.equal(idle.meta.get("M1")?.rewind, idle.meta.get(rowKey("T", s.projection.visibleTurnItems[0]!))?.rewind);
+
+  const blocked = project(s, [], blank(), false, undefined, false);
+  assert.equal(blocked.meta.get("M1")?.rewind, undefined);
+  assert.equal(blocked.meta.get("M2")?.rewind, undefined);
+
+  const withPending = blank();
+  withPending.pending = {
+    commandId: "C", messageId: "MP", threadId: "T", kind: "send", stage: "uncertain",
+    payload: { text: "waiting" }, at, draftRevision: 0, chips: [], prefixLength: 0,
+  };
+  const pendingView = project(s, [], withPending, false, undefined, true);
+  assert.equal(pendingView.meta.get("M1")?.rewind, undefined);
+  assert.equal(pendingView.meta.get("MP")?.rewind, undefined);
+});
+
+const noteOrigin = { key: "1:AA123456" as const, title: "Paper", attachmentKey: "BB123456" };
+const validNote = '```za-note\n{"v":1,"title":"Claim","body":"Prose"}\n```';
+
+test("za-note suppresses streamed JSON and carries a complete proposal and handoff onto turn metadata", () => {
+  const answer = row("assistant_message", 1);
+  answer.item.contextHandoffId = "transfer";
+  for (const streaming of [true, false]) {
+    answer.item.streaming = streaming;
+    answer.item.text = "Answer\n<details><summary>Suggested note</summary>" +
+      (streaming ? validNote.slice(0, 20) : validNote + "</details>");
+    const view = project(snapshot([answer]), [], blank(), false, noteOrigin);
+    const text = view.events.find((e) => e.t === "text")!;
+    assert.equal(text.delta, "Answer");
+    const meta = view.meta.get(text.turn)!;
+    assert.equal(meta.handoffId, "transfer");
+    assert.equal(!!meta.notePendingStream, streaming);
+    assert.equal(meta.noteProposal?.title, streaming ? undefined : "Claim");
+  }
+});
+
+test("za-note hints only for malformed completed replies, independently of PDF marks", () => {
+  const answer = row("assistant_message", 1);
+  for (const prefix of ["", "Answer\n"]) {
+    answer.item.text = prefix + "```za-note\n{}\n```";
+    const view = project(snapshot([answer]), [], blank(), false, noteOrigin);
+    assert.equal(view.events.find((e) => e.t === "text")!.delta,
+      (prefix ? "Answer\n\n" : "") + "Could not parse the suggested vault note.");
+  }
+});
+
+test("za-marks and za-note in one answer both survive projection", () => {
+  const answer = row("assistant_message", 1);
+  answer.item.text = "Answer\n```za-marks\n" +
+    JSON.stringify({ v: 1, attachmentKey: noteOrigin.attachmentKey, marks: [{ page: 1, kind: "note", at: [0, 1] }] }) +
+    "\n```\n" + validNote;
+  const view = project(snapshot([answer]), [], blank(), false, noteOrigin);
+  const text = view.events.find((e) => e.t === "text")!;
+  assert.equal(text.delta, "Answer");
+  assert.equal(view.marks.length, 1);
+  assert.equal(view.meta.get(text.turn)?.noteProposal?.body, "Prose");
+  assert.equal(view.meta.get(text.turn)?.proposalIds?.length, 1);
+});
+
+test("a note inside a marks disclosure still counts toward the one-note limit", () => {
+  const answer = row("assistant_message", 1);
+  const marks = "```za-marks\n" + JSON.stringify({
+    v: 1, attachmentKey: noteOrigin.attachmentKey, marks: [{ page: 1, kind: "note", at: [0, 1] }],
+  }) + "\n```";
+  for (const duplicate of [false, true]) {
+    answer.item.text = "Answer\n<details>\n" + marks + "\n" + validNote + "</details>" + (duplicate ? "\n" + validNote : "");
+    const view = project(snapshot([answer]), [], blank(), false, noteOrigin);
+    const text = view.events.find((e) => e.t === "text")!;
+    assert.equal(text.delta, duplicate ? "Answer\n\nCould not parse the suggested vault note." : "Answer");
+    assert.equal(view.meta.get(text.turn)?.noteProposal?.title, duplicate ? undefined : "Claim");
+    assert.equal(view.marks.length, 1);
   }
 });

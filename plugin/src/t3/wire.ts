@@ -1,5 +1,6 @@
 import type { Target } from "./contracts.ts";
 // IPC v1. The profile, project and workspace are build-time policy, never discovered from a paper.
+export type T3RuntimeMode = "approval-required" | "auto-accept-edits" | "auto" | "full-access";
 export interface T3BuildConfig {
   home: string;
   trialDir: string;
@@ -12,6 +13,7 @@ export interface T3BuildConfig {
   nodePath: string;
   t3Bin: string;
   zoteroCliBin: string;
+  runtimeMode?: T3RuntimeMode;
 }
 declare const __T3_PROFILE__: "main" | "trial" | undefined;
 declare const __T3_CONFIG__: T3BuildConfig | undefined;
@@ -43,6 +45,8 @@ export const MAIN_DATA = CFG.dataDir;
 export const NODE_PATH = CFG.nodePath;
 export const T3_BIN = CFG.t3Bin;
 export const ZOTERO_CLI_BIN = CFG.zoteroCliBin;
+export const RUNTIME_MODE: T3RuntimeMode =
+  T3_PROFILE === "trial" ? "approval-required" : (CFG.runtimeMode ?? "approval-required");
 const TARGET =
   T3_PROFILE === "trial"
     ? {
@@ -71,6 +75,14 @@ export const PIN = {
   workspaceRoot: CFG.workspaceRoot,
   pendingDir: DATA + "/t3-pending",
 } as const;
+export interface T3NotebookConfig {
+  root: string;
+  vault: string;
+  dirs: string[];
+  reviewDir?: string;
+}
+declare const __T3_NOTEBOOK__: T3NotebookConfig | null | undefined;
+export const NOTEBOOK: T3NotebookConfig | null = typeof __T3_NOTEBOOK__ !== "undefined" ? __T3_NOTEBOOK__ : null;
 export const MAX_LINE = 32 * 1024 * 1024;
 export const CONTEXT_RECORD_LIMIT = 60_000;
 export function contextFits(payload: object, encoder = new TextEncoder()) {
@@ -216,7 +228,7 @@ export function* codeFences(text: string) {
       if (marker[0] === "`" && info.includes("`")) continue;
       open = { start: line.index, body: line.index + line[0].length, marker, info };
     } else if (marker.startsWith(open.marker)) {
-      const adjacent = open.info === "za-marks" && /^<\/details\s*>/i.test(info);
+      const adjacent = (open.info === "za-marks" || open.info === "za-note") && /^<\/details\s*>/i.test(info);
       if (info && !adjacent) continue;
       const end = line.index + (adjacent ? line[0].indexOf("<") : line[0].length);
       yield { ...open, end, close: line.index };

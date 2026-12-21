@@ -17,7 +17,10 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 // T3 trial 0.18.0.4 (2026-12-20) includes the Node bridge and margin UI. Keep the startup cap
 // and allow about 6% growth from the measured 1,175,680-byte panel and 374,100-byte XPI.)
 // 0.18.0.12 (2026-12-20): interactive 8-handle figure crop + cross-iframe pointer drag (panel.js 1,255,382 B, XPI 399,570 B).
-const BUDGET = { "plugin.js": 12_000, "panel.js": 1_265_000, "zotero-agent.xpi": 403_000 };
+// 0.18.0.14 (2026-12-20): native T3 conversation rewind for Edit & resend / Delete from here (panel.js 1,269,240 B, XPI 403,562 B).
+// 0.18.0.15 (2026-12-20): Notebook Margin vault echo + za-note Review proposal bridge (panel.js 1,296,038 B, XPI 412,615 B).
+// 0.18.0.16 (2026-12-21): local session-deduplicated paper context cache + configurable runtimeMode (panel.js 1,311,999 B, XPI 417,450 B).
+const BUDGET = { "plugin.js": 12_000, "panel.js": 1_318_000, "zotero-agent.xpi": 422_000 };
 
 test("bundles stay within their size budget", () => {
   execFileSync("node", [join(root, "scripts", "build.mjs")], {

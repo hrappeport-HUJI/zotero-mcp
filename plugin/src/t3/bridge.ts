@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { once } from "node:events";
 import { readFileSync, lstatSync, realpathSync } from "node:fs";
-import { codeFences, contextFits, sameTarget, DATA, HOME, MAX_LINE, PIN, T3_BIN, check, encode, fault, offline, request, uuid } from "./wire.ts";
+import { codeFences, contextFits, sameTarget, DATA, HOME, MAX_LINE, PIN, RUNTIME_MODE, T3_BIN, check, encode, fault, offline, request, uuid } from "./wire.ts";
 import type { Args, Attachment, Fault, MessageContext, Reply, Request } from "./wire.ts";
 import { requestCard, response } from "./requests.ts";
 import type { Answer, ProviderChoice, Target } from "./contracts.ts";
@@ -71,8 +71,10 @@ function providers(config: any): ProviderChoice[] {
             ? "Not signed in"
             : p.status !== "ready" || p.availability === "unavailable"
               ? "Not ready"
-              : p.supportedRuntimeModes && !p.supportedRuntimeModes.includes("approval-required")
-                ? "Approval mode unavailable"
+              : p.supportedRuntimeModes && !p.supportedRuntimeModes.includes(RUNTIME_MODE)
+                ? RUNTIME_MODE === "approval-required"
+                  ? "Approval mode unavailable"
+                  : `${RUNTIME_MODE} mode unavailable`
                 : !p.models?.some((m: any) => !m.isLegacy)
                   ? "No models"
                   : undefined);
@@ -620,7 +622,7 @@ async function operate({ op, id, args: a }: Request) {
       title: a.title,
       generateTitle: false,
       modelSelection,
-      runtimeMode: "approval-required",
+      runtimeMode: RUNTIME_MODE,
       interactionMode: "default",
       workspaceStrategy: { type: "root" },
       initialMessage,
@@ -697,6 +699,26 @@ async function operate({ op, id, args: a }: Request) {
       type === "run.interrupt"
         ? { ...common, runId: run.id, reason: "Reader stopped this run", holdQueue: true }
         : { ...common, runId: run.id };
+  } else if (type === "checkpoint.rollback") {
+    const p = (await snapshot(threadId)).projection;
+    if (
+      p.thread.archivedAt ||
+      p.runs.some((r: any) => ["queued", "preparing", "starting", "running", "waiting"].includes(r.status)) ||
+      p.runtimeRequests?.some((r: any) => r.status === "pending")
+    )
+      throw fault("conflict", "Thread changed in T3");
+    const cp = p.checkpoints?.find((c: any) => c.id === a.checkpointId);
+    const scope = cp && p.checkpointScopes?.find((s: any) => s.id === cp.scopeId);
+    if (
+      !cp ||
+      !scope ||
+      scope.id !== a.scopeId ||
+      typeof scope.repositoryPath === "string" ||
+      !["ready", "missing", "error"].includes(cp.status)
+    )
+      throw fault("conflict", "Checkpoint unavailable in T3");
+    // Hardcode restoreFiles: false — Zotero Agent only rewinds conversation state, never workspace files.
+    command = { ...common, scopeId: scope.id, checkpointId: cp.id, restoreFiles: false };
   } else throw fault("unsupported", "Unsupported T3 command");
   const result = await rpc("orchestration.dispatchCommand", command);
   if (type === "message.dispatch") for (const a of command.attachments as Attachment[]) uploads.delete(a.id);
