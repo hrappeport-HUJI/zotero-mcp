@@ -1,3 +1,4 @@
+import { PIN } from "./fixtures.ts";
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, unlink, writeFile } from "node:fs/promises";
@@ -210,7 +211,7 @@ test("paper context drops library titles before clipping quotes without mutating
     { id: "1", kind: "selection" as const, label: "quote", ref: { libraryID: 1 }, auto: false, pinned: true, text: quote },
   ] };
   const context = { libraryTitles: ["文".repeat(1300)], matchedNotes: [], reviewRule: "Review" };
-  const payload = paperContext(origin, intent, undefined, context).records[0]!.payload as any;
+  const payload = paperContext(PIN, origin, intent, undefined, context).records[0]!.payload as any;
   assert(Buffer.byteLength(JSON.stringify(payload)) <= 60_000);
   assert.equal(payload.quotes[0].text, quote);
   assert.equal(payload.notebook.libraryTitles, undefined);

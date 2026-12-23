@@ -3,6 +3,7 @@
 import type { BackendId, DoctorCheck, PanelHost, SavedSession } from "../types.ts";
 import { cleanTitle, copyText, dayGroup, env, errMessage, h, icon, isMac, relTime, setKids, slotLabel, svg } from "./dom.ts";
 import { shortPath } from "./settings-model.ts";
+import type { ProviderId } from "./settings-model.ts";
 import { skillLabel } from "./skills-model.ts";
 import { t } from "../i18n.ts";
 import type { Key } from "../i18n.ts";
@@ -11,6 +12,9 @@ import type { Pinned } from "./skills-model.ts";
 // Product names stay as they are; "Custom" is a word, so it is looked up each time it is drawn.
 export const BACKEND_LABEL: Record<BackendId, string> = { "claude-code": "Claude Code", codex: "Codex", pi: "pi", opencode: "OpenCode", get custom() { return t("agent.custom.tab"); } };
 export const BACKENDS: BackendId[] = ["claude-code", "codex", "pi", "opencode", "custom"];
+/** The agents a picker lists, with T3 Code (where it can run) after OpenCode and before Custom. */
+export const providers = (t3: boolean): ProviderId[] => (t3 ? BACKENDS.flatMap((b): ProviderId[] => (b === "custom" ? ["t3", b] : [b])) : BACKENDS);
+export const providerLabel = (id: ProviderId): string => (id === "t3" ? "T3 Code" : BACKEND_LABEL[id]);
 
 /**
  * The logo (assets/logo.svg): a hollow square chat box with a small tail, and a red Z in it (--brand: the accent setting never recolours it). It follows the theme. The parts
@@ -109,7 +113,7 @@ export function frame(title: string, back: () => void, ...body: (HTMLElement | n
 
 // ───────────────────────────── history ─────────────────────────────
 
-export function historyView(host: PanelHost, o: { current(): string | null; back(): void; resume(s: SavedSession): void; deleted(id: string): void; renamed?(s: SavedSession): void }): { el: HTMLElement; refresh(): void } {
+export function historyView(host: PanelHost, o: { current(): string | null; back(): void; resume(s: SavedSession): void; deleted(id: string): void; renamed?(s: SavedSession): void; handoffCurrent?(): Promise<SavedSession | null> }): { el: HTMLElement; refresh(): void } {
   const list = h("div.hist__list");
   const q = h("input.input", { type: "search", placeholder: t("history.search"), "aria-label": t("history.search") }) as HTMLInputElement;
   let all: SavedSession[] | null = null;
@@ -117,8 +121,17 @@ export function historyView(host: PanelHost, o: { current(): string | null; back
   let renaming: string | null = null;
   let renameDraft = "";
   let copied: string | null = null;
+  /** The open chat could not be let go (an answer or a question under way): said on its row for a moment. */
+  let held: string | null = null;
 
   const copyCmd = async (s: SavedSession, cmd: string) => {
+    // The open chat: Zotero lets go of its agent first, so the terminal is the only one writing to the conversation.
+    if (o.current() === s.id && o.handoffCurrent && !(await o.handoffCurrent())) {
+      held = s.id;
+      paint();
+      env.win.setTimeout(() => { if (held === s.id) { held = null; paint(); } }, 2400);
+      return;
+    }
     if (!(await copyText(cmd))) return;
     copied = s.id;
     paint();
@@ -183,12 +196,14 @@ export function historyView(host: PanelHost, o: { current(): string | null; back
       }
       const cmd = host.resumeCommand(s);
       const done = copied === s.id;
+      const isHeld = held === s.id;
       out.push(h(`div.hrow${isCur ? ".hrow--on" : ""}`, null,
         h("button.hrow__main", { type: "button", onclick: () => o.resume(s), ...(isCur ? { "aria-current": "true" } : {}) },
           h("span.hrow__t", null, s.title || t("history.untitled")),
           h("span.hrow__m", null, `${BACKEND_LABEL[s.backend] ?? s.backend} · ${relTime(s.updatedAt)}`),
           s.cwd ? h("span.hrow__f", { title: s.cwd }, icon("folder"), h("span", null, shortPath(s.cwd, 30))) : null),
-        cmd ? h(`button.${done ? "lnk.hrow__copied" : "iconbtn.iconbtn.iconbtn--sm.hrow__cmd"}`, { type: "button", title: t("history.copyCmd"), "aria-label": done ? t("common.copied") : t("history.copyCmdFor", { title: s.title || t("history.chat") }), onclick: () => void copyCmd(s, cmd) }, icon(done ? "check" : "terminal"), done ? t("common.copied") : null) : null,
+        cmd && isHeld ? h("span.hrow__copied.menu__note--warn", { role: "status" }, "Wait for the answer to finish") : null,
+        cmd && !isHeld ? h(`button.${done ? "lnk.hrow__copied" : "iconbtn.iconbtn.iconbtn--sm.hrow__cmd"}`, { type: "button", title: "Continue in terminal", "aria-label": done ? t("common.copied") : t("history.copyCmdFor", { title: s.title || t("history.chat") }), onclick: () => void copyCmd(s, cmd) }, icon(done ? "check" : "terminal"), done ? t("common.copied") : null) : null,
         h("button.iconbtn.iconbtn--sm.hrow__ren", { type: "button", "aria-label": t("history.renameFor", { title: s.title || t("history.chat") }), title: t("history.rename"), onclick: () => { renaming = s.id; renameDraft = s.title; paint(); env.win.setTimeout(() => (list.querySelector(".hrow__edit") as HTMLInputElement | null)?.select(), 0); } }, icon("pencil")),
         h("button.iconbtn.iconbtn--sm.hrow__del", { type: "button", "aria-label": t("history.deleteFor", { title: s.title || t("history.chat") }), title: t("common.delete"), onclick: () => { confirming = s.id; paint(); } }, icon("trash"))));
     }

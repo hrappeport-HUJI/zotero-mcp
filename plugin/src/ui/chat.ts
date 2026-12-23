@@ -1,6 +1,7 @@
 // The conversation: the transcript state, the agent session behind it, and saving. No DOM here; the panel
 // renders `tr` whenever `onChange` fires.
 import type { AgentSession, BackendId, ChatEvent, ContextChip, PanelHost, PanelSettings, SavedSession } from "../types.ts";
+import type { PaperKey } from "../t3/contracts.ts";
 import { cleanTitle, clip, errMessage, nextId } from "./dom.ts";
 import { summary } from "./context.ts";
 import { chipHash, planContext } from "./economy.ts";
@@ -9,6 +10,13 @@ import { ownProviders } from "./settings-model.ts";
 import { applyEvent, emptyTranscript, promptFor, replay } from "./transcript.ts";
 import type { TranscriptState } from "./transcript.ts";
 import { t } from "../i18n.ts";
+import { ActiveWriterError } from "../agent/jsonrpc.ts";
+
+/** ActiveWriterError, also across a module boundary (the name survives where instanceof may not). */
+const isActiveWriter = (e: unknown): boolean => e instanceof ActiveWriterError || (e as Error | null)?.name === "ActiveWriterError";
+
+/** Taking a handed-off chat back failed for another reason: it stays handed off, and Retry tries the same conversation again. */
+const resumeFailed = (error: string): string => `Could not resume this conversation in Zotero yet: ${error}. Click Retry.`;
 
 export interface ChatDeps {
   host: PanelHost;
@@ -36,11 +44,22 @@ export class Chat {
   sending = false;
   /** A `/compact` the user asked for is running (sending is set too). */
   compacting = false;
+  /** The message being sent, until it is in the transcript and handed to the saver: the composer is already empty and
+   *  History does not have it yet, so a panel that goes away now takes it back into the draft. */
+  unsent: { text: string; chips: ContextChip[] } | null = null;
   /** The chips the last message carried, marked `repeat` when only named (the context popover lists them). */
   lastContext: ContextChip[] = [];
+  /** The saved chat was handed to another app (desktop, terminal): Zotero holds no session for it until resumeFromExternal(). */
+  externallyActive = false;
+  /** Why the last resumeFromExternal() could not take the chat back, or null. */
+  externalError: string | null = null;
   private resume: SavedSession | null = null;
   private unsub: (() => void) | null = null;
   private gen = 0;
+  /** Which chat this is: a new, loaded or forgotten chat changes it (closeSession alone does not). A handoff checks it after every wait. */
+  private chatGen = 0;
+  /** A handoff is under way: a second one, a send and any session start wait for it to finish. */
+  private handingOff = false;
   /** The send or /compact under way. A new chat (reset) drops it: what that call still does when it comes back is no longer this chat's. */
   private run: object | null = null;
   /** Sessions being closed: the next one starts once they are gone (a resumed chat's own old process, above all). Never awaited by the UI. */
@@ -69,6 +88,9 @@ export class Chat {
 
   get busy(): boolean { return this.sending || this.tr.running !== null; }
 
+  /** Changes whenever this becomes another chat (new, loaded, forgotten): work started for one chat checks it before it lands. */
+  get generation(): number { return this.chatGen; }
+
   /** Fold an event into the transcript, ask for a render, and save it. */
   dispatch(ev: ChatEvent, persist = true): void {
     if (ev.t === "notice" && ev.compacted) { this.sent.clear(); this.shown.clear(); this.d.shownChanged(); } // the summary may have dropped what was sent
@@ -88,7 +110,143 @@ export class Chat {
     return this.session?.backend ?? (this.resume?.agentSessionId ? this.resume.backend : this.d.host.getSettings().backend);
   }
 
-  async ensureSession(): Promise<AgentSession> {
+  /** User messages in this chat as Zotero saved them. */
+  savedUserTurns(): number {
+    return this.tr.messages.filter((m) => m.role === "user").length;
+  }
+
+  /** A question the agent asked that nobody answered yet: handing off now would leave the agent stalled on it. */
+  private hasOpenPermission(): boolean {
+    return this.tr.messages.some((m) => m.role === "assistant" && m.blocks.some((b) => b.type === "permission" && b.resolved === undefined));
+  }
+
+  /**
+   * Let another app (the agent's desktop app, a terminal) take this conversation: save what is here, stop Zotero's own
+   * process for it (and wait until it is gone), and hold sending until resumeFromExternal(). Null (nothing done) when
+   * there is nothing to hand over, a handoff, a turn, a start or a question is under way, or the chat was left (a new
+   * or another saved chat) while Zotero's process was stopping: only the chat that was handed off is ever marked.
+   */
+  async handoff(): Promise<SavedSession | null> {
+    const target = this.saved;
+    // Everything up to the first await runs at once: a second click sees the lock.
+    if (this.handingOff || this.externallyActive || !target?.agentSessionId || this.busy || this.starting || this.hasOpenPermission()) return null;
+    this.handingOff = true;
+    const chatGen = this.chatGen;
+    const same = () => chatGen === this.chatGen && this.saved?.id === target.id;
+    try {
+      this.persister.flush();
+      this.resume = target;
+      await this.closeSession();
+      if (!same()) return null;
+      const gen = this.gen;
+      await this.closing; // every process this chat had is gone, not only the last one
+      if (!same() || gen !== this.gen) return null;
+      this.persister.flush();
+      this.externallyActive = true;
+      this.externalError = null;
+      this.d.onChange();
+      return this.saved;
+    } finally {
+      this.handingOff = false;
+    }
+  }
+
+  /**
+   * Take the conversation back from the other app. False (and the chat stays handed off, on its own agent and
+   * conversation) when that fails for any reason: never a fresh session, never another agent.
+   */
+  async resumeFromExternal(): Promise<boolean> {
+    if (this.handingOff) return false;
+    this.externalError = null;
+    if (!this.resume && this.saved?.agentSessionId) this.resume = this.saved;
+    const target = this.resume?.agentSessionId ? this.resume : null;
+    const chatGen = this.chatGen;
+    if (!target) {
+      this.externalError = resumeFailed("nothing to resume");
+      this.d.onChange();
+      return false;
+    }
+    let sess: AgentSession;
+    try {
+      sess = await this.ensureSession({ allowExternal: true });
+    } catch (e) {
+      if (chatGen !== this.chatGen) return false; // another chat now: nothing of this one is shown in it
+      this.externallyActive = true;
+      this.resume = target;
+      this.externalError = isActiveWriter(e)
+        ? "This conversation is still open in the external app. Close it there, then click Retry."
+        : resumeFailed(errMessage(e));
+      this.d.onChange();
+      return false;
+    }
+    if (chatGen !== this.chatGen) return false;
+    this.externallyActive = false;
+    this.externalError = null;
+    const { imported, unknownDelta } = this.ingestReplayedTurns(sess);
+    if (imported === 0) {
+      if (unknownDelta > 0) {
+        this.dispatch({ t: "notice", level: "info", message: `Continued elsewhere · resumed with ${unknownDelta} newer turn${unknownDelta === 1 ? "" : "s"} in agent context (messages sent outside Zotero may not appear above)` });
+      } else {
+        this.dispatch({ t: "notice", level: "info", message: "Resumed in Zotero" });
+      }
+    }
+    return true;
+  }
+
+  /** Append any turns replayed by session/load beyond what Zotero already holds in its transcript. */
+  private ingestReplayedTurns(sess: AgentSession): { imported: number; unknownDelta: number } {
+    const savedCount = this.savedUserTurns();
+    if (sess.replayedHistory === undefined) {
+      return { imported: 0, unknownDelta: sess.replayedTurns != null ? Math.max(0, sess.replayedTurns - savedCount) : 0 };
+    }
+    const history = sess.replayedHistory;
+    let lastSavedText = "";
+    for (let i = this.tr.messages.length - 1; i >= 0; i--) {
+      const m = this.tr.messages[i]!;
+      if (m.role === "user") { lastSavedText = m.text.trim(); break; }
+    }
+    const matches = (replayed: string, saved: string) => {
+      const r = replayed.trim();
+      return r === saved || (!!saved && r.endsWith(saved));
+    };
+    let startIdx: number;
+    if (savedCount === 0) startIdx = 0;
+    else if (history.length <= savedCount) startIdx = history.length;
+    else if (matches(history[savedCount - 1]!.text, lastSavedText)) startIdx = savedCount;
+    else {
+      startIdx = savedCount;
+      for (let i = history.length - 1; i >= savedCount - 1; i--) {
+        if (matches(history[i]!.text, lastSavedText)) { startIdx = i + 1; break; }
+      }
+    }
+    const newer = history.slice(startIdx);
+    if (newer.length > 0) {
+      this.dispatch({ t: "notice", level: "info", message: "Continued elsewhere" });
+      for (const turn of newer) {
+        this.dispatch({ t: "user", id: nextId("u") + Date.now().toString(36), text: turn.text, chips: [] });
+        if (turn.events.length > 0) {
+          const turnId = nextId("t") + Date.now().toString(36);
+          this.dispatch({ t: "turn_start", turn: turnId });
+          for (const ev of turn.events) {
+            if (ev.t === "text" || ev.t === "thought" || ev.t === "tool" || ev.t === "plan" || ev.t === "permission") {
+              this.dispatch({ ...ev, turn: turnId });
+            } else {
+              this.dispatch(ev);
+            }
+          }
+          this.dispatch({ t: "turn_end", turn: turnId, stop: "end_turn" });
+        }
+      }
+      this.persister.flush();
+    }
+    return { imported: newer.length, unknownDelta: 0 };
+  }
+
+  /** `allowExternal`: only resumeFromExternal() may start a session while the chat is handed off. */
+  async ensureSession(opts?: { allowExternal?: boolean }): Promise<AgentSession> {
+    if (this.handingOff) throw new Error("handing off");
+    if (this.externallyActive && !opts?.allowExternal) throw new Error("externally active");
+    const external = !!opts?.allowExternal && this.externallyActive;
     if (this.session) return this.session;
     if (this.starting) return this.starting;
     const gen = this.gen;
@@ -103,6 +261,7 @@ export class Chat {
       await this.closing;
       current();
       const resume = this.resume?.agentSessionId ? this.resume : null;
+      if (external && !resume) throw new Error("nothing to resume"); // taking a chat back never starts a new one
       const folder = this.resume?.cwd;
       const start = async (set: PanelSettings, b: BackendId, resumeSessionId?: string) => {
         const prep = await host.prepareSession(folder, b);
@@ -124,6 +283,8 @@ export class Chat {
         sess = await start(set, resume ? resume.backend : set.backend, resume?.agentSessionId);
       } catch (e) {
         current();
+        // Another app still holds this conversation, or this is taking it back from one: never start over beside it.
+        if (isActiveWriter(e) || external) throw e;
         // The agent no longer has this conversation (it prunes old ones), cannot load one, or the chat was made with an
         // agent that does not start now: go on in a fresh session, once, and say so. Any other failure is reported as it is,
         // and the chat can still be resumed when it is fixed.
@@ -157,6 +318,7 @@ export class Chat {
         this.dispatch(ev);
         if (ev.t === "turn_end") { this.d.turnEnded(ev.stop); this.persister.flush(); }
       });
+      if (!external && resumed && !this.sending) this.ingestReplayedTurns(sess);
       return sess;
     })();
     this.starting = p;
@@ -178,8 +340,8 @@ export class Chat {
     return done;
   }
 
-  async send(text: string, used: ContextChip[]): Promise<void> {
-    if (this.busy || this.d.blockReason()) return;
+  async send(text: string, used: ContextChip[], paperKey?: PaperKey | null): Promise<void> {
+    if (this.busy || this.externallyActive || this.handingOff || this.d.blockReason()) return;
     const host = this.d.host;
     if (!this.saved) {
       const set = host.getSettings();
@@ -188,16 +350,31 @@ export class Chat {
       // snapshotted onto the chat: changing the setting later never re-rules an existing conversation.
       const titleSource = set.titleSource;
       const paper = titleSource === "question" ? null : host.paperTitle(used);
-      this.saved = { id: nextId("s") + Date.now().toString(36), title: paper ? clip(paper, 80) : clip(text, 60), titleSource, backend: set.backend, cwd: this.resume?.cwd ?? "", agentSessionId: this.resume?.agentSessionId ?? "", updatedAt: Date.now() };
+      this.saved = { id: nextId("s") + Date.now().toString(36), title: paper ? clip(paper, 80) : clip(text, 60), titleSource, backend: set.backend, cwd: this.resume?.cwd ?? "", agentSessionId: this.resume?.agentSessionId ?? "", ...(paperKey ? { paperKey } : {}), updatedAt: Date.now() };
     }
     this.sending = true;
+    this.unsent = { text, chips: used };
     const run = (this.run = {});
     const mine = () => this.run === run;
     // The bubble shows what the composer showed: context already in this chat is only named to the agent, not shown again.
     const fresh = used.filter((c) => !this.isShown(c));
     for (const c of used) this.shown.set(c.id, chipHash(c));
     this.d.shownChanged();
-    this.dispatch({ t: "user", id: nextId("u") + Date.now().toString(36), text, chips: fresh.map(summary) });
+    const chips = fresh.map(summary);
+    // Pictures go to the host's image store, and only their ids into the saved chat (never base64 in the JSONL).
+    const save = host.reading?.saveSentImage;
+    if (save) {
+      const sid = this.saved.id; // the chat's own id: stable from the first message on, unlike the agent's
+      await Promise.all(fresh.map(async (c, i) => {
+        const chip = chips[i];
+        if (!chip || !c.image?.data) return;
+        const id = await save.call(host.reading, sid, { mime: c.image.mime, data: c.image.data }).catch(() => null);
+        if (id && mine()) chips[i] = { ...chip, imageId: id };
+      }));
+      if (!mine()) return;
+    }
+    this.dispatch({ t: "user", id: nextId("u") + Date.now().toString(36), text, chips });
+    this.unsent = null;
     try {
       const starting = this.ensureSession();
       // The focused paper's metadata and full-text file, prepared while the session starts (never longer than 1.5 s after).
@@ -268,7 +445,7 @@ export class Chat {
   /** Summarise the conversation now (the bridge's own /compact, when it has a verified one); a notice tells the result. */
   async compact(): Promise<void> {
     const s = this.session;
-    if (!s?.canCompact || this.busy) return;
+    if (!s?.canCompact || this.busy || this.handingOff) return;
     this.sending = this.compacting = true;
     const run = (this.run = {});
     this.d.onChange();
@@ -338,7 +515,10 @@ export class Chat {
    * comes back is dropped (`run`).
    */
   async reset(): Promise<void> {
+    this.chatGen++;
     this.leave();
+    this.externallyActive = false;
+    this.externalError = null;
     this.tr = emptyTranscript();
     this.saved = null;
     this.resume = null;
@@ -365,6 +545,7 @@ export class Chat {
 
   /** The saved chats were all deleted: this one is no longer one of them, and nothing of it still waiting is written. */
   forget(): void {
+    this.chatGen++;
     this.persister.drop();
     this.saved = null;
     this.resume = null;
@@ -373,6 +554,7 @@ export class Chat {
   /** The chat is being left (a new chat, the panel going away): save it as it stands, and let its session go. */
   private leave(): void {
     this.run = null;
+    this.unsent = null;
     this.sending = this.compacting = false;
     const running = this.tr.running;
     if (running && this.saved) this.dispatch({ t: "turn_end", turn: running, stop: "cancelled" });

@@ -1,8 +1,9 @@
+import { PIN, T3_PROFILE } from "./fixtures.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { buildSync } from "esbuild";
-import { PIN, T3_PROFILE } from "../../src/t3/wire.ts";
+
 
 test("the Trial menu warms on idle, retries failed validation and never loads panel.js during startup", async () => {
   const script = buildSync({
@@ -50,7 +51,7 @@ test("the Trial menu warms on idle, retries failed validation and never loads pa
     },
     Zotero: {
       Profile: { dir: PIN.profileDir },
-      Prefs: { get: (key: string) => (key === "httpServer.port" ? PIN.port : undefined) },
+      Prefs: { get: (key: string) => (key === "httpServer.port" ? PIN.port : key.endsWith("settings") ? JSON.stringify({ t3: { enabled: true } }) : undefined) },
       PreferencePanes: { register: async () => {} },
       logError: () => {
         errors++;

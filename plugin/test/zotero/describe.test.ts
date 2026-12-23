@@ -26,3 +26,24 @@ test("ordinary text is untouched", () => {
   const { text } = describeContext([chip("selection", "a < b and c > d; see <em>context</em>")]);
   assert.ok(text.includes(`"a < b and c > d; see <em>context</em>"`));
 });
+
+test("a cropped figure keeps its label, quoted caption and image, distinct from an area annotation or page", () => {
+  const image = { mime: "image/png", data: "cG5n" } as const;
+  const crop = { ...chip("area", "A   map"), label: "Figure 2", ref: { ...ref, pageLabel: "iii", rect: [0, 0, 0.5, 0.5] as const }, image };
+  const result = describeContext([crop]);
+  assert.match(result.text, /- Figure 2 \(p\.iii\) — "A map": the image is attached/);
+  assert.deepEqual(result.images, [image]);
+  assert.match(describeContext([{ ...crop, ref: { ...crop.ref, annotationKey: "MARK1234" } }]).text, /selected area on p.iii/);
+  assert.match(describeContext([{ ...crop, ref }]).text, /the whole page p.3/);
+});
+
+test("crop labels stay on one line, fit 120 characters and mention their page once", () => {
+  const describe = (label: string) => describeContext([{
+    ...chip("area", ""), label, ref: { ...ref, pageLabel: "343", rect: [0, 0, 1, 1] },
+  }]).text.split("\n")[2];
+  assert.equal(describe("  Figure\n  2\t ·    p.343 "), "- Figure 2 · p.343");
+  assert.equal(describe("Figure 2 (p.343)"), "- Figure 2 (p.343)");
+  assert.equal(describe("Figure 2 · p.3430"), "- Figure 2 · p.3430 (p.343)");
+  assert.equal(describe("x".repeat(150)), "- " + "x".repeat(120) + " (p.343)");
+  assert.equal(describe("  \n "), "- figure crop (p.343)");
+});

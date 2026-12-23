@@ -1,10 +1,12 @@
+import { PIN, DATA } from "./fixtures.ts";
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import type { ContextChip } from "../../src/types.ts";
 import type { DraggedFigure } from "../../src/t3/contracts.ts";
-import { DATA, PIN } from "../../src/t3/wire.ts";
-import { CLI_WRAPPER, createT3Host, registerDiscussions, waitForTrialClose } from "../../src/zotero/t3-host.ts";
+
+import { consumeDraggedFigure, onLiveFigure, registerReading, waitForReadingClose } from "../../src/zotero/reading.ts";
+import { cliWrapper, createT3Host, registerDiscussions, waitForTrialClose } from "../../src/zotero/t3-host.ts";
 import {
   hitFigure, installPdfFigureOverlays, isAnnotationToolActive, isOverChatPanel,
   paddedFigureRect, pageRectToStageRect, resizeCropRect, shortFigureLabel,
@@ -323,7 +325,7 @@ test("a figure handle attaches once, supports both drag formats and expires uncl
   assert.equal(handle.title, "Add Figure 2 to chat");
   const crop = f.page.find("za-fig-crop")!;
   assert.equal(crop.textContent, "");
-  assert.equal(crop.title, "Crop subfigure(s)");
+  assert.equal(crop.title, "Crop subfigure (or hold C)");
   const svg = crop.children[0]!;
   assert.equal(svg.tag, "svg");
   assert.deepEqual(
@@ -443,9 +445,13 @@ test("highlighted figure supports cross-iframe pointer drag to #zmc-panel and Es
   assert.equal(f.chips.length, 1);
 });
 
-test("interactive crop mode supports draw, 8-handle resize, move, Done/Enter, drag-to-chat, and Cancel/Escape re-edit", async (t) => {
+test("button crop auto-finalizes on draw, re-adjust supports 8-handle resize, move, Done/Enter, drag-to-chat, and Cancel/Escape", async (t) => {
   const f = install(t);
   await tick();
+  const outer = paddedFigureRect([0.25, 0.25, 0.5, 0.25], 0.03);
+  const pct = (s: Record<string, string>) =>
+    Object.fromEntries(Object.entries(s).map(([k, v]) => [k, Number(parseFloat(v).toFixed(4))]));
+
   const cropBtn = f.page.find("za-fig-crop")!;
   cropBtn.emit("click");
   const layer = f.page.find("za-fig-layer")!;
@@ -454,67 +460,147 @@ test("interactive crop mode supports draw, 8-handle resize, move, Done/Enter, dr
   assert.equal(strip.parent, layer, "strip must be a sibling of surface so overflow:hidden never clips it");
   assert(surface.classList.contains("za-fig-surface--draw"));
 
-  // Draw initial marquee: [0.1, 0.2] -> [0.6, 0.7] (w=0.5, h=0.5 inside outer=[0.22, 0.22, 0.56, 0.31])
+  // Draw initial marquee: [0.1, 0.2] -> [0.6, 0.7] (w=0.5, h=0.5 inside outer) -> auto-finalizes!
   surface.emit("pointerdown", { pointerId: 4, button: 0, clientX: 10, clientY: 20 });
   assert.equal(surface.capture, 4);
   surface.emit("pointermove", { pointerId: 4, clientX: 60, clientY: 70 });
   surface.emit("pointerup", { pointerId: 4, clientX: 60, clientY: 70 });
+  assert(!surface.isConnected, "button crop auto-finalizes immediately after drawing");
 
-  // Stays in crop mode with 8 handles
-  assert(surface.isConnected);
-  const cropBox = surface.find("za-fig-crop-box")!;
+  const ready = layer.find("za-fig-crop-ready")!;
+  assert(ready);
+  const initialRect = rounded(subCropToPageRect({ x: 0.1, y: 0.2, w: 0.5, h: 0.5 }, outer));
+  assert.deepEqual(rounded(f.selections.at(-1)?.crop.rect), initialRect);
+
+  // Clicking crop on the finalized crop re-opens 8-handle adjust mode
+  const reCrop = ready.find("za-fig-crop")!;
+  assert.equal(reCrop.title, "Adjust crop (or hold C)");
+  reCrop.emit("click");
+  const editSurface = layer.find("za-fig-surface")!;
+  assert(editSurface.isConnected);
+  const cropBox = editSurface.find("za-fig-crop-box")!;
   assert(cropBox);
   for (const h of ["nw", "n", "ne", "e", "se", "s", "sw", "w"]) {
     assert(cropBox.find(`za-fig-h--${h}`), `missing handle ${h}`);
   }
 
   // Resize SE handle by (+10, +10) -> [0.1, 0.2, 0.6, 0.6]
-  const pct = (s: Record<string, string>) =>
-    Object.fromEntries(Object.entries(s).map(([k, v]) => [k, Number(parseFloat(v).toFixed(4))]));
   const se = cropBox.find("za-fig-h--se")!;
-  surface.emit("pointerdown", { pointerId: 5, button: 0, clientX: 60, clientY: 70, target: se });
-  surface.emit("pointermove", { pointerId: 5, clientX: 70, clientY: 80 });
-  surface.emit("pointerup", { pointerId: 5, clientX: 70, clientY: 80 });
+  editSurface.emit("pointerdown", { pointerId: 5, button: 0, clientX: 60, clientY: 70, target: se });
+  editSurface.emit("pointermove", { pointerId: 5, clientX: 70, clientY: 80 });
+  editSurface.emit("pointerup", { pointerId: 5, clientX: 70, clientY: 80 });
   assert.deepEqual(pct(cropBox.style), { left: 10, top: 20, width: 60, height: 60 });
 
   // Move interior by (+10, -10) -> [0.2, 0.1, 0.6, 0.6]
-  surface.emit("pointerdown", { pointerId: 6, button: 0, clientX: 40, clientY: 40, target: cropBox });
-  surface.emit("pointermove", { pointerId: 6, clientX: 50, clientY: 30 });
-  surface.emit("pointerup", { pointerId: 6, clientX: 50, clientY: 30 });
+  editSurface.emit("pointerdown", { pointerId: 6, button: 0, clientX: 40, clientY: 40, target: cropBox });
+  editSurface.emit("pointermove", { pointerId: 6, clientX: 50, clientY: 30 });
+  editSurface.emit("pointerup", { pointerId: 6, clientX: 50, clientY: 30 });
   assert.deepEqual(pct(cropBox.style), { left: 20, top: 10, width: 60, height: 60 });
 
   // Confirm with Enter -> creates highlighted draggable crop & calls select
   f.doc.emit("keydown", { key: "Enter" });
-  assert(!surface.isConnected);
-  const ready = layer.find("za-fig-crop-ready")!;
-  assert(ready);
-  const expectedRect = rounded(subCropToPageRect({ x: 0.2, y: 0.1, w: 0.6, h: 0.6 }, paddedFigureRect([0.25, 0.25, 0.5, 0.25], 0.03)));
+  assert(!editSurface.isConnected);
+  const ready2 = layer.find("za-fig-crop-ready")!;
+  assert(ready2);
+  const expectedRect = rounded(subCropToPageRect({ x: 0.2, y: 0.1, w: 0.6, h: 0.6 }, outer));
   assert.deepEqual(rounded(f.selections.at(-1)?.crop.rect), expectedRect);
 
   // Drag ready crop to #zmc-panel attaches exact adjusted rect
-  ready.emit("pointerdown", { pointerId: 7, button: 0, clientX: 40, clientY: 40 });
-  ready.emit("pointermove", { pointerId: 7, clientX: 250, clientY: 60 });
-  ready.emit("pointerup", { pointerId: 7, clientX: 250, clientY: 60 });
+  ready2.emit("pointerdown", { pointerId: 7, button: 0, clientX: 40, clientY: 40 });
+  ready2.emit("pointermove", { pointerId: 7, clientX: 250, clientY: 60 });
+  ready2.emit("pointerup", { pointerId: 7, clientX: 250, clientY: 60 });
   await tick();
   assert.equal(f.chips.length, 1);
   assert.deepEqual(rounded(f.chips[0]?.ref.rect), expectedRect);
   assert.equal(f.chips[0]?.label, "Figure 2 (crop) · p.ii");
 
   // Re-edit crop -> pre-populates existing rect, Cancel/Escape restores prior crop
-  ready.find("za-fig-crop")!.emit("click");
-  const editSurface = layer.find("za-fig-surface")!;
-  const editBox = editSurface.find("za-fig-crop-box")!;
-  assert.equal(Number(parseFloat(editBox.style.left!).toFixed(4)), 20);
-  assert.equal(Number(parseFloat(editBox.style.width!).toFixed(4)), 60);
+  ready2.find("za-fig-crop")!.emit("click");
+  const editSurface2 = layer.find("za-fig-surface")!;
+  const editBox2 = editSurface2.find("za-fig-crop-box")!;
+  assert.equal(Number(parseFloat(editBox2.style.left!).toFixed(4)), 20);
+  assert.equal(Number(parseFloat(editBox2.style.width!).toFixed(4)), 60);
   f.doc.emit("keydown", { key: "Escape" });
-  assert(!editSurface.isConnected);
+  assert(!editSurface2.isConnected);
   assert(layer.find("za-fig-crop-ready"));
   assert.deepEqual(rounded(f.selections.at(-1)?.crop.rect), expectedRect);
 });
 
-test("the Trial host shares a single-use drag between windows and removes overlays with its last owner", async (t) => {
+test("holding C enters crop/resize mode, finalizes on keyup or blur, and ignores modifiers/repeat/inputs", async (t) => {
+  const f = install(t);
+  await tick();
+  const outer = paddedFigureRect([0.25, 0.25, 0.5, 0.25], 0.03);
+  const layer = f.page.find("za-fig-layer")!;
+  const box = layer.find("za-fig-box")!;
+
+  // Select figure first
+  f.page.emit("pointerdown", { button: 0, clientX: 50, clientY: 40 });
+  f.page.emit("pointerup", { button: 0, detail: 1, clientX: 50, clientY: 40 });
+  assert(box.classList.contains("za-fig-box--selected"));
+
+  // Ignore modifiers, repeat, editable inputs, and #zmc-panel
+  const inputTarget = { closest: (sel: string) => sel.includes("input") };
+  const panelTarget = { closest: (sel: string) => sel.includes("#zmc-panel") };
+  for (const ev of [
+    { key: "c", metaKey: true },
+    { key: "c", ctrlKey: true },
+    { key: "c", altKey: true },
+    { key: "c", repeat: true },
+    { key: "c", target: inputTarget },
+    { key: "c", target: panelTarget },
+    { key: "c", target: { isContentEditable: true } },
+  ]) {
+    f.doc.emit("keydown", ev);
+    assert(!layer.find("za-fig-surface"), `should ignore ${JSON.stringify(ev)}`);
+  }
+
+  // Tapping C without drawing cancels cleanly back to the selected figure
+  f.doc.emit("keydown", { key: "c" });
+  assert(layer.find("za-fig-surface"));
+  f.doc.emit("keyup", { key: "c" });
+  assert(!layer.find("za-fig-surface"));
+  assert(!layer.find("za-fig-crop-ready"));
+  assert(box.classList.contains("za-fig-box--selected"));
+
+  // Hold C on selected figure: draw stays open until keyup('c'), then finalizes into draggable crop
+  f.doc.emit("keydown", { key: "c" });
+  const surface = layer.find("za-fig-surface")!;
+  assert.match(layer.find("za-fig-strip")!.children[0]!.textContent, /release C/i);
+  surface.emit("pointerdown", { pointerId: 11, button: 0, clientX: 10, clientY: 20 });
+  surface.emit("pointermove", { pointerId: 11, clientX: 60, clientY: 70 });
+  surface.emit("pointerup", { pointerId: 11, clientX: 60, clientY: 70 });
+  assert(surface.isConnected, "hold-C stays open while C is held");
+  const se = surface.find("za-fig-h--se")!;
+  surface.emit("pointerdown", { pointerId: 12, button: 0, clientX: 60, clientY: 70, target: se });
+  surface.emit("pointermove", { pointerId: 12, clientX: 70, clientY: 80 });
+  surface.emit("pointerup", { pointerId: 12, clientX: 70, clientY: 80 });
+  assert(surface.isConnected);
+  f.reader._window.dispatchEvent(Object.assign(new Event("keyup", { cancelable: true }), { key: "C" }));
+  assert(!surface.isConnected, "releasing C finalizes crop");
+  const ready = layer.find("za-fig-crop-ready")!;
+  assert(ready);
+  const firstRect = rounded(subCropToPageRect({ x: 0.1, y: 0.2, w: 0.6, h: 0.6 }, outer));
+  assert.deepEqual(rounded(f.selections.at(-1)?.crop.rect), firstRect);
+
+  // Hold C again on finalized crop -> pre-populates existing rect, resize, finalize on window blur
+  f.reader._window.dispatchEvent(Object.assign(new Event("keydown", { cancelable: true }), { key: "c" }));
+  const editSurface = layer.find("za-fig-surface")!;
+  const editBox = editSurface.find("za-fig-crop-box")!;
+  assert.equal(Number(parseFloat(editBox.style.width!).toFixed(4)), 60);
+  const nw = editBox.find("za-fig-h--nw")!;
+  editSurface.emit("pointerdown", { pointerId: 13, button: 0, clientX: 10, clientY: 20, target: nw });
+  editSurface.emit("pointermove", { pointerId: 13, clientX: 20, clientY: 30 });
+  editSurface.emit("pointerup", { pointerId: 13, clientX: 20, clientY: 30 });
+  f.reader._window.dispatchEvent(new Event("blur"));
+  assert(!editSurface.isConnected, "blur while holding C finalizes crop cleanly");
+  const updatedRect = rounded(subCropToPageRect({ x: 0.2, y: 0.3, w: 0.5, h: 0.5 }, outer));
+  assert.deepEqual(rounded(f.selections.at(-1)?.crop.rect), updatedRect);
+});
+
+test("the shared Reader owns overlays, with one Add command and a single-use drag across T3 and stock windows", async (t) => {
   const f = readerFixture(t);
   const prefs: Record<string, unknown> = {
+    "extensions.zotero-chat.settings": JSON.stringify({ t3: { ...PIN, enabled: true } }),
     "httpServer.port": PIN.port, useDataDir: true, dataDir: PIN.dataDir,
     "httpServer.enabled": true, "httpServer.localAPI.enabled": true,
   };
@@ -523,7 +609,7 @@ test("the Trial host shares a single-use drag between windows and removes overla
     Prefs: { get: (k: string) => prefs[k] },
   });
   // Validation reads only these in-memory file and process doubles.
-  const wrapper = CLI_WRAPPER;
+  const wrapper = cliWrapper(PIN);
   const lines = ["42\n", ""];
   const fake = {
     Services: { appinfo: { processID: 42, OS: "Darwin" } }, Ci: {},
@@ -542,13 +628,28 @@ test("the Trial host shares a single-use drag between windows and removes overla
   t.after(async () => {
     for (const host of owners) host.dispose();
     await waitForTrialClose();
+    await waitForReadingClose();
     for (const name of ["Zotero", ...Object.keys(fake)]) Reflect.deleteProperty(globalThis, name);
   });
+  const menus: ((event: any) => void)[] = [];
+  Object.assign(f.zotero.Reader, {
+    registerEventListener(type: string, cb: (event: any) => void) {
+      if (type === "createAnnotationContextMenu") menus.push(cb);
+    },
+  });
+  registerReading("test", assert.fail, () => true);
+  registerReading("test", assert.fail, () => true);
   await registerDiscussions("test", assert.fail, () => true);
+  const commands: string[] = [];
+  assert.equal(menus.length, PIN.profile === "trial" ? 1 : 2); // raw Node tests have no compiled Trial binding
+  for (const menu of menus) menu({
+    reader: f.reader, params: { ids: ["ABC12345"] }, append: (cmd: any) => commands.push(cmd.label),
+  });
+  assert.deepEqual(commands, ["Add to chat in Zotero Agent"]);
   await tick();
   const drag = () => f.page.find("za-fig-drag")!.emit("dragstart");
   drag(); // even before the first panel exists
-  const first = createT3Host(DATA, spawner)!, second = createT3Host(DATA, spawner)!;
+  const first = createT3Host(PIN, DATA, spawner)!, second = createT3Host(PIN, DATA, spawner)!;
   owners.push(first, second);
   assert.equal(first.port.consumeDraggedFigure?.()?.paperKey, "1:PAPER123");
   assert.equal(second.port.consumeDraggedFigure?.(), null);
@@ -561,6 +662,10 @@ test("the Trial host shares a single-use drag between windows and removes overla
   drag();
   second.dispose();
   assert.equal(second.port.consumeDraggedFigure?.(), null);
+  assert.equal(consumeDraggedFigure()?.label, "Figure 2");
+  assert.equal(consumeDraggedFigure(), null);
+  assert(f.handlers.size > 0);
+  await waitForReadingClose();
   assert.equal(f.handlers.size, 0);
   assert.equal(f.head.children.length, 0);
   assert.equal(f.observers.size, 0);
@@ -625,17 +730,53 @@ test("overlay capture mousedown and figure/crop interactions always clear Zotero
   assertCleared("crop surface pointerdown");
   stick();
   surface.emit("pointerup", { pointerId: 22, clientX: 60, clientY: 70 });
-  assertCleared("crop surface pointerup");
+  assertCleared("crop surface pointerup (auto-finalized)");
+
+  // Re-opening crop to adjust and confirming with Enter also clears stuck state
+  const ready = layer.find("za-fig-crop-ready")!;
+  ready.find("za-fig-crop")!.emit("click");
   stick();
   f.doc.emit("keydown", { key: "Enter" });
   assertCleared("crop confirm Enter");
 
   // Pressing & dragging finished crop clears stuck state
-  const ready = layer.find("za-fig-crop-ready")!;
+  const ready2 = layer.find("za-fig-crop-ready")!;
   stick();
-  ready.emit("pointerdown", { pointerId: 23, button: 0, clientX: 30, clientY: 30 });
+  ready2.emit("pointerdown", { pointerId: 23, button: 0, clientX: 30, clientY: 30 });
   assertCleared("ready crop pointerdown");
   stick();
-  ready.emit("pointerup", { pointerId: 23, clientX: 40, clientY: 30 });
+  ready2.emit("pointerup", { pointerId: 23, clientX: 40, clientY: 30 });
   assertCleared("ready crop pointerup");
+});
+
+
+test("stock overlays honor legacy and current auto-attach settings without a T3 host", async (t) => {
+  const f = readerFixture(t);
+  let settings: object = {};
+  let changed: (() => void) | undefined;
+  Object.assign(f.zotero, { Prefs: {
+    get: () => JSON.stringify(settings),
+    registerObserver(_: string, cb: () => void) { changed = cb; return "observer"; },
+    unregisterObserver() { changed = undefined; },
+  } });
+  t.after(async () => { await waitForReadingClose(); Reflect.deleteProperty(globalThis, "Zotero"); });
+  registerReading("stock", assert.fail, () => true);
+  const chips: (ContextChip | null)[] = [];
+  onLiveFigure((ev) => chips.push(ev?.chip ?? null));
+  await tick();
+  f.page.emit("pointerdown", { button: 0, clientX: 50, clientY: 40 });
+  f.page.emit("pointerup", { button: 0, detail: 1, clientX: 50, clientY: 40 });
+  await tick();
+  assert.equal(chips.at(-1), null);
+  settings = { t3AutoAttach: true };
+  changed!();
+  await tick();
+  assert.equal(chips.at(-1)?.auto, true);
+  assert.equal(chips.at(-1)?.image?.data, "cG5n");
+  settings = { autoAttach: false, t3AutoAttach: true };
+  changed!();
+  assert.equal(chips.at(-1), null);
+  await waitForReadingClose();
+  assert.equal(changed, undefined);
+  assert.equal(f.handlers.size, 0);
 });

@@ -320,6 +320,8 @@ const BASE = `
 .zmc .hrow__cmd { opacity: 0; } .zmc :is(.hrow:hover, .hrow:focus-within) .hrow__cmd, .zmc .hrow__cmd:focus-visible { opacity: 1; }
 @media (hover: none) { .zmc .hrow__cmd { opacity: 0.7; } }
 .zmc .hrow__copied { flex: none; color: var(--ok); }
+/* Continue in…: its menu is .hd__menu (styles-t3), anchored to the header; the handed-off banner is a .cnote. */
+.zmc .hd { position: relative; }
 .zmc .hist__note { display: flex; gap: var(--s2); margin: var(--s1) 0 0; font-size: var(--fs-2); color: var(--ink-muted); line-height: 1.5; } .zmc .hist__note svg { width: 14px; height: 14px; margin-top: 2px; }
 .zmc .hrow__t { color: var(--ink); }
 .zmc .hrow__m { font-size: var(--fs-1); color: var(--ink-muted); }
@@ -388,6 +390,27 @@ const BASE = `
 
 .zmc .folder__p { min-width: 0;  font: var(--fs-2) var(--mono); color: var(--ink); }
 .zmc .folder__acts { display: flex; flex-wrap: wrap; gap: var(--s2); margin-top: var(--s2); }
+/* ---------- T3 Code: its setup card (settings-t3.ts), and the shell's own screens (shell.ts) ---------- */
+.zmc.zmc[hidden] { display: none; }
+.zmc .t3set { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s3); min-width: 0; }
+.zmc .wcards .t3set { padding: var(--s3); border: 1px solid var(--rule); border-radius: var(--r2); background: var(--paper-raised); }
+.zmc .t3set .inlineerr { margin-top: 0; }
+.zmc .t3set__st { display: flex; align-items: center; gap: var(--s2); min-width: 0; font-size: var(--fs-2); }
+.zmc .t3set__stt { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.zmc .t3set__led { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--ink-faint); }
+.zmc .t3set__led--ok { background: var(--ok); }
+.zmc .t3set__row { display: flex; align-items: center; gap: var(--s2); min-width: 0; }
+.zmc .t3set__row .select { flex: 1; min-width: 0; }
+.zmc .t3set__acts, .zmc .shell__acts { display: flex; flex-wrap: wrap; gap: var(--s2); }
+.zmc .shellbar { flex: none; display: flex; align-items: center; gap: var(--s2); min-height: 32px; padding: 0 var(--s2) 0 var(--s4); border-bottom: 1px solid var(--rule); background: var(--tint-hover); font-size: var(--fs-2); }
+.zmc .shellbar__t { flex: 1; min-width: 0; color: var(--ink-muted); }
+.zmc .shellbar .lnk { flex: none; color: var(--ink); }
+.zmc .shell__body { flex: 1; min-height: 0; display: grid; place-items: center; padding: var(--s4); overflow-y: auto; }
+.zmc .shell__msg { display: grid; justify-items: center; gap: var(--s2); max-width: 22rem; text-align: center; }
+.zmc .shell__msg .shell__acts { justify-content: center; margin-top: var(--s1); }
+.zmc .shell__t { margin: 0; color: var(--ink-muted); }
+.zmc .shell__d { margin: 0; font-size: var(--fs-2); color: var(--ink-muted); overflow-wrap: anywhere; }
+.zmc .shell__i svg { width: 16px; height: 16px; color: var(--warn); }
 .zmc .about { display: grid; gap: var(--s1); margin: var(--s3) 0 0; font-size: var(--fs-2); color: var(--ink-muted); }
 .zmc .keys { display: grid; grid-template-columns: 1fr auto; gap: var(--s2) var(--s3); align-items: center; margin: 0; font-size: var(--fs-2); }
 .zmc .keys dt { color: var(--ink-muted); } .zmc .keys dd { margin: 0; text-align: right; }

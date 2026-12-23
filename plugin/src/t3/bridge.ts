@@ -3,14 +3,15 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { once } from "node:events";
 import { readFileSync, lstatSync, realpathSync } from "node:fs";
-import { codeFences, contextFits, sameTarget, DATA, HOME, MAX_LINE, PIN, RUNTIME_MODE, T3_BIN, check, encode, fault, offline, request, uuid } from "./wire.ts";
+import { codeFences, contextFits, sameTarget, MAX_LINE, T3_TRIAL_LOCKED, TRIAL_BUILD_CONFIG, validateBridgeConfig, validateEnvironment, absolutePath, runtimeOrigin, projectSummary, type T3BridgeConfig, check, encode, fault, offline, request, uuid } from "./wire.ts";
 import type { Args, Attachment, Fault, MessageContext, Reply, Request } from "./wire.ts";
 import { requestCard, response } from "./requests.ts";
 import type { Answer, ProviderChoice, Target } from "./contracts.ts";
 
 const run = promisify(execFile);
-const cli = async (...args: string[]) => {
-  const result = run(T3_BIN, ["auth", "session", ...args], { encoding: "utf8", timeout: 12000 });
+let binding: T3BridgeConfig;
+const cli = async (bin: string, ...args: string[]) => {
+  const result = run(bin, ["auth", "session", ...args], { encoding: "utf8", timeout: 12000 });
   result.child.stdin?.end();
   return (await result).stdout;
 };
@@ -26,7 +27,7 @@ function revoke(id: string) {
 }
 async function release(id: string) {
   try {
-    if (Date.now() < leases.get(id)!) await cli("revoke", id);
+    if (Date.now() < leases.get(id)!) await cli(binding.t3Bin, "revoke", id);
     leases.delete(id);
   } catch (e: any) {
     if (/not found|expired|already revoked/i.test(String(e.stderr) + String(e.stdout))) {
@@ -38,7 +39,7 @@ async function release(id: string) {
 }
 async function issue(): Promise<{ sessionId: string; token: string }> {
   const session = JSON.parse(
-    await cli(
+    await cli(binding.t3Bin,
       "issue",
       "--scope",
       "orchestration:read",
@@ -47,7 +48,7 @@ async function issue(): Promise<{ sessionId: string; token: string }> {
       "--ttl",
       "1h",
       "--label",
-      PIN.sessionLabel,
+      binding.sessionLabel,
       "--json",
     ),
   );
@@ -71,10 +72,10 @@ function providers(config: any): ProviderChoice[] {
             ? "Not signed in"
             : p.status !== "ready" || p.availability === "unavailable"
               ? "Not ready"
-              : p.supportedRuntimeModes && !p.supportedRuntimeModes.includes(RUNTIME_MODE)
-                ? RUNTIME_MODE === "approval-required"
+              : p.supportedRuntimeModes && !p.supportedRuntimeModes.includes(binding.runtimeMode)
+                ? binding.runtimeMode === "approval-required"
                   ? "Approval mode unavailable"
-                  : `${RUNTIME_MODE} mode unavailable`
+                  : `${binding.runtimeMode} mode unavailable`
                 : !p.models?.some((m: any) => !m.isLegacy)
                   ? "No models"
                   : undefined);
@@ -158,15 +159,14 @@ async function http(path: string, publicRead = false, bearer = token) {
   return response.json();
 }
 function verifyEnvironment(env: any) {
-  check(env.environmentId === PIN.environmentId);
-  if (env.orchestrationProtocolVersion !== 2 || !/^0\.1\.\d+$/.test(env.serverVersion))
-    throw fault("unsupported", "T3 version not validated for Zotero Agent");
+  check(env.environmentId === binding.environmentId);
+  validateEnvironment(env);
 }
 function verifySnapshot(threadId: string, snapshot: any) {
   const t = snapshot.projection.thread;
-  if (t.id !== threadId || t.projectId !== PIN.projectId || t.deletedAt) {
+  if (t.id !== threadId || t.projectId !== binding.projectId || t.deletedAt) {
     verified.delete(threadId);
-    throw fault("conflict", "Thread is outside Literature or deleted");
+    throw fault("conflict", "Thread is outside this project or deleted");
   }
   if (!verified.has(threadId)) verified.set(threadId, new Map());
   indexImages(threadId, snapshot.projection);
@@ -317,16 +317,9 @@ function rotate(socket: WebSocket, delay = 2880000) {
 // Keep the current connection usable through ticket creation, config checks and subscription setup.
 // IDs are process-wide. Late unary replies can finish on the retired socket, but its chunks are ignored.
 async function connect(previous?: WebSocket) {
-  const runtime = JSON.parse(readFileSync(HOME + "/.t3/userdata/server-runtime.json", "utf8"));
-  check(
-    runtime.host === "127.0.0.1" &&
-      Number.isInteger(runtime.port) &&
-      runtime.port > 0 &&
-      runtime.port <= 65535 &&
-      runtime.origin === "http://127.0.0.1:" + runtime.port &&
-      (!previous || origin === runtime.origin),
-  );
-  origin = runtime.origin;
+  const nextOrigin = readOrigin(binding.home);
+  check(!previous || origin === nextOrigin);
+  origin = nextOrigin;
   const advertised = await http("/.well-known/t3/environment", true);
   verifyEnvironment(advertised);
   if (closing || ws !== previous) throw offline();
@@ -343,7 +336,7 @@ async function connect(previous?: WebSocket) {
     const projects = await http("/api/projects", false, session.token);
     check(
       projects.projects.some(
-        (p: any) => p.id === PIN.projectId && p.workspaceRoot === PIN.workspaceRoot && !p.archivedAt && !p.deletedAt,
+        (p: any) => p.id === binding.projectId && p.workspaceRoot === binding.workspaceRoot && !p.archivedAt && !p.deletedAt,
       ),
     );
     const { ticket } = await http("/api/auth/websocket-ticket/rpc", false, session.token);
@@ -410,11 +403,13 @@ async function connect(previous?: WebSocket) {
     throw e;
   }
 }
-setInterval(() => {
-  if (!ready) return;
-  if (Date.now() - lastFrame > 15000 || ws?.readyState !== WebSocket.OPEN) schedule();
-  else send({ _tag: "Ping" });
-}, 5000).unref();
+function heartbeat() {
+  setInterval(() => {
+    if (!ready) return;
+    if (Date.now() - lastFrame > 15000 || ws?.readyState !== WebSocket.OPEN) schedule();
+    else send({ _tag: "Ping" });
+  }, 5000).unref();
+}
 
 const uploads = new Map<string, Attachment>();
 const safeName = (x: unknown): x is string =>
@@ -435,7 +430,7 @@ async function upload({ file, type, name, mimeType }: Args) {
       mimeType.length <= 100,
   );
   if (type === "image") check(/^image\/(png|gif|jpeg|webp)$/.test(mimeType));
-  const path = PIN.pendingDir + "/" + file;
+  const path = binding.pendingDir + "/" + file;
   check(realpathSync(path) === path);
   const stat = lstatSync(path);
   check(stat.isFile() && stat.size > 0 && stat.size <= (type === "image" ? 10 : 50) * 1024 * 1024);
@@ -468,10 +463,10 @@ async function upload({ file, type, name, mimeType }: Args) {
 }
 // Only recover pending IDs journaled by this profile. Never permit deletion of claimed thread files.
 function recoverUploads(ids: Set<string>) {
-  const path = DATA + "/t3-papers.json";
+  const path = binding.indexPath;
   check(realpathSync(path) === path);
   const index = JSON.parse(readFileSync(path, "utf8"));
-  check(index.profile === PIN.profile && index.projectId === PIN.projectId && index.environmentId === PIN.environmentId);
+  check(index.profile === binding.profile && index.projectId === binding.projectId && index.environmentId === binding.environmentId);
   for (const paper of Object.values(index.papers) as any[]) {
     const p = paper.pending?.payload;
     for (const a of p?.initialMessage?.attachments ?? p?.attachments ?? []) if (ids.has(a.id)) uploads.set(a.id, a);
@@ -582,7 +577,14 @@ async function asset(threadId: string, { attachmentId, fileName, mimeType }: Arg
 }
 async function operate({ op, id, args: a }: Request) {
   if (op === "hello") {
-    check(!started && Object.entries(PIN).every(([k, v]) => a[k] === v));
+    if (started) throw fault("conflict", "T3 bridge already configured");
+    const candidate = validateBridgeConfig(a);
+    if (T3_TRIAL_LOCKED) {
+      check(TRIAL_BUILD_CONFIG && candidate.profile === "trial");
+      check(Object.entries(validateBridgeConfig(TRIAL_BUILD_CONFIG)).every(([k, v]) => a[k] === v));
+    } else check(candidate.profile === "main");
+    binding = Object.freeze(candidate);
+    heartbeat();
     started = true;
     return { serverVersion: await connect(), protocol: 2, inlineMessageContext };
   }
@@ -607,7 +609,7 @@ async function operate({ op, id, args: a }: Request) {
   const threadId = uuid(a.threadId);
   if (op === "snapshot") return snapshot(threadId, a.paged === true);
   if (op === "launch") {
-    check(a.projectId === PIN.projectId && typeof a.title === "string");
+    check(a.projectId === binding.projectId && typeof a.title === "string");
     // A repeated launch may address an existing thread. Check its owner before presenting a receipt.
     const existing = await snapshot(threadId).catch((e) => {
       if (e.code !== "missing") throw e;
@@ -618,11 +620,11 @@ async function operate({ op, id, args: a }: Request) {
     const result = await rpc("orchestration.launchThread", {
       commandId: uuid(a.commandId),
       threadId,
-      projectId: PIN.projectId,
+      projectId: binding.projectId,
       title: a.title,
       generateTitle: false,
       modelSelection,
-      runtimeMode: RUNTIME_MODE,
+      runtimeMode: binding.runtimeMode,
       interactionMode: "default",
       workspaceStrategy: { type: "root" },
       initialMessage,
@@ -725,11 +727,13 @@ async function operate({ op, id, args: a }: Request) {
   return result;
 }
 
+let discoveryWork: Promise<unknown> | undefined;
 let shutdownWork: Promise<void> | undefined;
 function shutdown() {
   return (shutdownWork ??= (async () => {
     closing = true;
     disconnect();
+    await discoveryWork?.catch(() => {});
     await Promise.allSettled(issuing);
     await Promise.all(Array.from(leases.keys(), revoke));
   })());
@@ -761,7 +765,50 @@ async function stop() {
 process.on("SIGTERM", stop).on("SIGINT", stop);
 process.stdout.on("error", stop);
 process.on("uncaughtException", stop).on("unhandledRejection", stop);
+function readOrigin(home: string) {
+  return runtimeOrigin(JSON.parse(readFileSync(home + "/.t3/userdata/server-runtime.json", "utf8")));
+}
+
+async function discover(line: string) {
+  let request;
+  try { request = JSON.parse(line); }
+  catch { throw fault("invalid", "Invalid discovery request"); }
+  check(!T3_TRIAL_LOCKED && request?.v === 1 && request.op === "discover");
+  const bin = absolutePath(request.t3Bin);
+  origin = readOrigin(absolutePath(request.home));
+  const environment = validateEnvironment(await http("/.well-known/t3/environment", true));
+  if (closing) throw offline();
+  const session = JSON.parse(await cli(bin, "issue", "--scope", "orchestration:read", "--ttl", "5m",
+    "--label", "zotero-agent-discovery", "--json"));
+  check(typeof session?.sessionId === "string" && session.sessionId);
+  try {
+    check(typeof session.token === "string" && session.token);
+    const { projects } = await http("/api/projects", false, session.token);
+    check(Array.isArray(projects));
+    return { ...environment, projects: projects.flatMap(p => {
+      if (!p || p.archivedAt || p.deletedAt) return [];
+      try { return [projectSummary(p)]; } catch { return []; }
+    }) };
+  } finally {
+    await cli(bin, "revoke", session.sessionId);
+  }
+}
+
+async function oneShot(line?: string) {
+  let result;
+  try {
+    if (!line) throw fault("invalid", "Invalid discovery request");
+    discoveryWork = discover(line);
+    result = { v: 1, ok: true, result: await discoveryWork };
+  } catch (e) {
+    result = { v: 1, ok: false, error: sanitize(e) };
+  }
+  if (!process.stdout.write(JSON.stringify(result) + "\n")) await once(process.stdout, "drain");
+  process.exit(0);
+}
+
 async function main() {
+  const discovering = process.argv.includes("--discover");
   let parts: Buffer[] = [],
     length = 0;
   for await (const chunk of process.stdin) {
@@ -770,15 +817,19 @@ async function main() {
       const end = chunk.indexOf(10, start);
       const part = chunk.subarray(start, end < 0 ? undefined : end);
       length += part.length;
+      if (discovering && length > 16384) return oneShot();
       if (length >= MAX_LINE) return stop();
       parts.push(part);
       if (end < 0) break;
-      void handle(Buffer.concat(parts).toString("utf8"));
+      const line = Buffer.concat(parts).toString("utf8");
+      if (discovering) return oneShot(line);
+      void handle(line);
       parts = [];
       length = 0;
       start = end + 1;
     }
   }
+  if (discovering) return oneShot();
   await stop();
 }
 void main();

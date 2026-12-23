@@ -1,3 +1,4 @@
+import { PIN, T3_PROFILE, RUNTIME_MODE } from "./fixtures.ts";
 // Exercise the actual compiled Node entry in memory. No real CLI, files, network or tokens.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -7,19 +8,19 @@ import { PassThrough } from "node:stream";
 import { runInNewContext } from "node:vm";
 import { setImmediate as tick } from "node:timers/promises";
 import { buildSync } from "esbuild";
-import { PIN, RUNTIME_MODE, T3_PROFILE, encode, type Args, type Op } from "../../src/t3/wire.ts";
+import { encode, type Args, type Op } from "../../src/t3/wire.ts";
 
 const script = buildSync({
   entryPoints: ["src/t3/bridge.ts"],
   platform: "node",
   format: "cjs",
-  target: "node24",
+  target: "node22",
   bundle: true,
   write: false,
-  define: { __T3_PROFILE__: JSON.stringify(T3_PROFILE) },
+  define: { __T3_PROFILE__: JSON.stringify(T3_PROFILE), __T3_TRIAL_CONFIG__: JSON.stringify(T3_PROFILE === "trial" ? PIN : null) },
 }).outputFiles[0]!.text;
 const threadId = crypto.randomUUID();
-function harness(failure = "") {
+function harness(failure = "", discovery = false) {
   const stdout = new EventEmitter(),
     stdin = new PassThrough();
   const env = {
@@ -28,7 +29,10 @@ function harness(failure = "") {
     serverVersion: failure === "version" ? "0.2.0" : "0.1.18",
     orchestrationProtocolVersion: failure === "protocol" ? 3 : 2,
   };
-  const proc = Object.assign(new EventEmitter(), { stdin, stdout, stderr: { write() {} }, exit: () => {} });
+  let intervals = 0;
+  const exits: number[] = [];
+  const proc = Object.assign(new EventEmitter(), { argv: discovery ? ["--discover"] : [], stdin, stdout,
+    stderr: { write() {} }, exit: (code: number) => exits.push(code) });
   const sent: any[] = [],
     lines: any[] = [],
     cli: string[][] = [],
@@ -195,11 +199,17 @@ function harness(failure = "") {
       if (ms < 1000) queueMicrotask(cb);
     },
     clearTimeout() {},
-    setInterval: () => ({ unref() {} }),
+    setInterval: () => { intervals++; return { unref() {} }; },
     fetch: async (url: string, options: RequestInit) => {
       assert.equal(options.redirect, "error");
       const path = new URL(url).pathname;
       if (path.endsWith("/bounded")) snapshotReads++;
+      if (discovery && path === "/api/projects") {
+        if (failure === "projects") throw new Error("withheld private failure");
+        const p = { id: PIN.projectId, title: "Selected", workspaceRoot: PIN.workspaceRoot, private: "withheld" };
+        return { ok: true, json: async () => ({ projects: [p, { ...p, archivedAt: "then" },
+          { ...p, deletedAt: "then" }, { ...p, workspaceRoot: "/tmp/../wrong" }, { ...p, id: "bad" }] }) };
+      }
       if (path.startsWith("/api/assets/")) {
         assert.equal(options.headers, undefined);
         assert(options.signal);
@@ -240,7 +250,7 @@ function harness(failure = "") {
     await tick();
     return lines.find((r) => r.id === id);
   };
-  return { lines, sockets, cli, sent, call, stdout, stdin, proc, renewals, timeouts, resume: () => resume(),
+  return { lines, exits, intervals: () => intervals, sockets, cli, sent, call, stdout, stdin, proc, renewals, timeouts, resume: () => resume(),
     snapshot, attachment, snapshotReads: () => snapshotReads };
 }
 
@@ -648,4 +658,46 @@ test("checkpoint.rollback hardcodes restoreFiles: false and validates idle non-r
     type: "checkpoint.rollback", threadId, commandId: crypto.randomUUID(), scopeId: "S0", checkpointId: "CP0",
   })).error.code, "conflict");
   await h.call("close");
+});
+
+test("no connection or timer before hello, and no reconfiguration afterwards", async () => {
+  const h = harness();
+  assert.equal((await h.call("config")).error.code, "offline");
+  assert.equal(h.intervals(), 0);
+  assert.equal(h.sockets.length, 0);
+  assert.equal(h.cli.length, 0);
+  if (T3_PROFILE === "trial") {
+    for (const key of ["profileDir", "dataDir", "t3Bin", "home", "workspaceRoot", "storageDir", "pendingDir", "indexPath"] as const)
+      assert.equal((await h.call("hello", { ...PIN, [key]: PIN[key] + "/other" })).ok, false);
+    for (const patch of [{ projectId: crypto.randomUUID() }, { environmentId: crypto.randomUUID() },
+      { runtimeMode: "auto" }, { port: 23119 }, { profile: "main" }, { notebook: {} }])
+      assert.equal((await h.call("hello", { ...PIN, ...patch })).ok, false);
+    assert.equal(h.cli.length, 0);
+  }
+  assert((await h.call("hello", PIN)).ok);
+  assert.equal((await h.call("hello", PIN)).error.code, "conflict");
+  assert.equal(h.intervals(), 1);
+  await h.call("close");
+});
+
+test("discovery is one read-only lease, bounded, filtered, revoked on failure and has no timers or sockets", async () => {
+  for (const failure of ["", "projects", "origin", "protocol", "large"]) {
+    const h = harness(failure, true);
+    h.stdin.write((failure === "large" ? "x".repeat(16385) :
+      JSON.stringify({ v: 1, op: "discover", home: PIN.home, t3Bin: PIN.t3Bin })) + "\n");
+    await tick();
+    assert.deepEqual(h.exits, [0]);
+    assert.equal(h.lines.length, 1);
+    assert(!JSON.stringify(h.lines).includes("withheld"));
+    assert.equal(h.intervals() + h.renewals.length + h.timeouts.length + h.sockets.length, 0);
+    const success = T3_PROFILE === "main" && !failure;
+    assert.equal(h.lines[0].ok, success);
+    if (success) assert.deepEqual(h.lines[0].result.projects, [{ id: PIN.projectId, name: "Selected", workspaceRoot: PIN.workspaceRoot }]);
+    if (success || (T3_PROFILE === "main" && failure === "projects")) {
+      assert.deepEqual(h.cli.map(a => [...a]), [
+        ["auth", "session", "issue", "--scope", "orchestration:read", "--ttl", "5m", "--label", "zotero-agent-discovery", "--json"],
+        ["auth", "session", "revoke", "probe-1"],
+      ]);
+    } else assert.equal(h.cli.length, 0);
+  }
 });

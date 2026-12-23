@@ -1,9 +1,9 @@
 {
-  "name": "Zotero Agent (T3)",
+  "name": "Zotero Agent",
   "id": "chat@zotero-mcp",
   "slug": "zotero-agent",
-  "version": "0.18.0.16",
-  "description": "An AI chat panel in Zotero that runs your own agent (Claude Code, Codex, pi): chat with your PDFs, cite pages, annotate and organise your library through zotero-cli.",
+  "version": "0.18.0.18",
+  "description": "An AI chat panel in Zotero that runs T3 Code or your own ACP agent (Claude Code, Codex, pi): chat with your PDFs, cite pages, annotate and organise your library through zotero-cli.",
   "license": "AGPL-3.0-or-later",
   "homepage": "https://github.com/hrappeport-HUJI/zotero-mcp",
   "updateUrl": "https://127.0.0.1/zotero-agent-t3/updates.json",

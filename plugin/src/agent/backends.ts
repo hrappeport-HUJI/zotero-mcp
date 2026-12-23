@@ -36,7 +36,7 @@
 //                            NOT -32601, so the model call must be picked from what session/new advertised (session.ts
 //                            #modelVia). session/set_config_option works and answers with the full configOptions plus a
 //                            config_option_update update; session/set_mode works; `_meta.steering` is advertised.
-import type { BackendId, BuiltinBackendId, Spawner } from "../types.ts";
+import type { BackendId, BuiltinBackendId, HandoffTarget, Spawner } from "../types.ts";
 import { dirnameOf, findBinary } from "./env.ts";
 import { readShimTarget } from "./windows.ts";
 import { t } from "../i18n.ts";
@@ -242,9 +242,38 @@ export async function findClaudeExecutable(spawner: Spawner, env: Record<string,
   }
 }
 
-/** `cd "<folder>" && <resume command>`: what to paste in a terminal to continue a chat started in the panel. */
+/** POSIX single-quoting: safe for any string, including quotes and newlines. */
+const shellQuote = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
+
+// Session ids are pasted unquoted after the CLI name, so only plain id characters pass, and never a leading "-" (an option).
+const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
+/** A Codex thread id as its app's codex://threads/ URL takes it (lowercase, as the URL opener accepts). */
+const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+
+/** A session id that is safe to paste after a CLI name: plain id characters, starting with a letter or digit. */
+export const isSafeSessionId = (id: string): boolean => SAFE_ID.test(id);
+
+/** `cd '<folder>' && <resume command>`: what to paste in a terminal to continue a chat started in the panel. Null for an id that is not safe to paste. */
 export function resumeCommand(backend: BackendId, cwd: string, sessionId: string): string | null {
-  if (backend === "custom") return null;
-  const quoted = `'${cwd.replace(/'/g, `'\\''`)}'`;
-  return `cd ${quoted} && ${BACKENDS[backend].resume(sessionId)}`;
+  if (backend === "custom" || !isSafeSessionId(sessionId)) return null;
+  return `cd ${shellQuote(cwd)} && ${BACKENDS[backend].resume(sessionId)}`;
+}
+
+/** Where to continue a saved chat outside Zotero: the terminal command, plus the backend's desktop app when it has one. */
+export function handoffTarget(backend: BackendId, cwd: string, sessionId: string): HandoffTarget | null {
+  if (backend === "custom" || !cwd.trim()) return null;
+  const terminalCmd = resumeCommand(backend, cwd, sessionId);
+  if (!terminalCmd) return null;
+  switch (backend) {
+    case "codex":
+      return UUID.test(sessionId) ? { appLabel: "Codex", appUrl: "codex://threads/" + sessionId, terminalCmd } : { appLabel: "Codex", terminalCmd };
+    case "claude-code": {
+      const desktopCmd = `cd ${shellQuote(cwd)} && claude --desktop --resume ${sessionId}`;
+      return UUID.test(sessionId)
+        ? { appLabel: "Claude Desktop", appUrl: "claude://resume?session=" + sessionId, desktopCmd, terminalCmd }
+        : { appLabel: "Claude Desktop", desktopCmd, terminalCmd };
+    }
+    default:
+      return { terminalCmd };
+  }
 }

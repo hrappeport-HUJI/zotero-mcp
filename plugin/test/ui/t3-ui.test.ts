@@ -665,14 +665,15 @@ test("reading-only empty state, disabled Open in T3, slim 36px header with dot s
   assert.equal(statBtn.classList.contains("t3stat--pill"), false);
   assert.equal(root.querySelector(".hd__mode"), null, "no separate mode pill cluttering 36px header");
 
-  // Runtime mode changed warning moves to status tooltip and ⋯ overflow menu
+  // The thread's own mode is a plain note in the status tooltip and ⋯ overflow menu, never a warning
   push(baseView({ threadId: "t-1", sync: "synced", runtimeMode: "auto" }));
   assert.equal(openBtn.disabled, false);
-  assert.match(statBtn.title, /Mode changed in T3: auto/);
+  assert.match(statBtn.title, /This thread: auto/);
   root.querySelector(".hd__more")!.click();
   const menu = root.querySelector(".hd__menu")!;
   assert.equal(menu.hidden, false);
-  assert.match(menu.textContent, /Mode changed in T3: auto/);
+  assert.match(menu.textContent, /This thread: auto/);
+  assert.equal(menu.querySelector(".menu__note--warn"), null);
 
   // Status dot expands to a pill ONLY for approval or offline
   push(baseView({ threadId: "t-1", sync: "approval", runtimeMode: "approval-required" }));

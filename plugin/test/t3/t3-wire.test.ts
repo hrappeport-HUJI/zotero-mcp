@@ -1,7 +1,8 @@
+import { PIN, CLI } from "./fixtures.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { MAX_LINE, PIN, encode, formatVisibleQuotes, ops, reply, request } from "../../src/t3/wire.ts";
-import { CLI, CLI_WRAPPER, prefix, resolveOrigin, sanitizeTrialHint, threadURL, trialMatches, trialWrapper } from "../../src/zotero/t3-host.ts";
+import { MAX_LINE, projectSummary, validateBridgeConfig, encode, formatVisibleQuotes, ops, reply, request } from "../../src/t3/wire.ts";
+import { cliWrapper, paperContext, prefix, resolveOrigin, sanitizeTrialHint, threadURL } from "../../src/zotero/t3-host.ts";
 
 test("visible quotes include only nonempty text chips, with a printed page or one-based fallback", () => {
   const hidden = [
@@ -61,25 +62,39 @@ test("32 MiB cap counts UTF-8 bytes and the terminating LF", () => {
   assert.throws(() => encode({ ...r, result: r.result.slice(1) + "é" }), { code: "too_large" });
   assert.throws(() => reply("x".repeat(MAX_LINE)), { code: "too_large" });
 });
+test("project labels allow backslashes and invalid labels cannot invalidate a bridge binding", () => {
+  const name = "A\\B";
+  assert.equal(projectSummary({ id: PIN.projectId, name, workspaceRoot: PIN.workspaceRoot }).name, name);
+  assert.equal(validateBridgeConfig({ ...PIN, projectName: name }).projectName, name);
+  for (const projectName of ["", " ", "A\nB", "A\x80B", 2])
+    assert.deepEqual(validateBridgeConfig({ ...PIN, projectName }), validateBridgeConfig(PIN));
+});
+
+test("paper context distinguishes Zotero group IDs from local library IDs", t => {
+  const library = { isGroup: true, groupID: 987 };
+  Object.assign(globalThis, { Zotero: { Items: { getByLibraryAndKey: () => ({ library }) } } });
+  t.after(() => { Reflect.deleteProperty(globalThis, "Zotero"); });
+  const paper = () => paperContext(PIN, { key: "2:CM6LVVL5", title: "Paper" },
+    { text: "Q", draftRevision: 1, chips: [], target: { instanceId: "a", model: "b" } },
+  ).records[0]!.payload.paper as Record<string, unknown>;
+  assert.equal(paper().libraryID, 2);
+  assert.equal(paper().groupID, 987);
+  library.isGroup = false;
+  assert(!("groupID" in paper()));
+});
+
 test("profile, port, data and wrapper must all match exactly", () => {
-  const profile = PIN.profileDir,
-    data = PIN.dataDir;
-  assert(trialMatches(profile, PIN.port, data, CLI));
-  assert(!trialMatches(profile + "/", PIN.port, data, CLI));
-  assert(!trialMatches(profile, 1, data, CLI));
-  assert(!trialMatches(profile, PIN.port, data + "/other", CLI));
-  assert(!trialMatches(profile, PIN.port, data, "zotero-cli"));
-  const script = CLI_WRAPPER;
-  assert(trialWrapper(script));
-  assert(!trialWrapper(script.replace(String(PIN.port), String(PIN.port + 1))));
-  assert(!trialWrapper(script + "\necho unexpected"));
-  const text = prefix(
+  assert.equal(validateBridgeConfig(PIN).profileDir, PIN.profileDir);
+  for (const patch of [{ profileDir: PIN.profileDir + "/" }, { port: 0 }, { dataDir: "/tmp/../other" }, { home: "relative" }])
+    assert.throws(() => validateBridgeConfig({ ...PIN, ...patch }));
+  assert(cliWrapper(PIN).includes("ZOTERO_LOCAL_WRITE=false"));
+  const text = prefix(PIN,
     { key: "1:CM6LVVL5", title: "Paper", attachmentKey: "WYFP449A" },
     { text: "Q", draftRevision: 1, chips: [], target: { instanceId: "a", model: "b" } },
   );
   for (const value of [CLI, String(PIN.port), "CM6LVVL5", "WYFP449A", "create", "update", "delete", "batch"]) assert(text.includes(value));
-  assert.equal(threadURL(PIN.projectId), "t3code://threads/" + PIN.environmentId + "/" + PIN.projectId);
-  for (const id of ["", PIN.projectId + "?foo", "../abc", "https://invalid"]) assert.throws(() => threadURL(id));
+  assert.equal(threadURL(PIN, PIN.projectId), "t3code://threads/" + PIN.environmentId + "/" + PIN.projectId);
+  for (const id of ["", PIN.projectId + "?foo", "../abc", "https://invalid"]) assert.throws(() => threadURL(PIN, id));
 });
 test("attachment parent takes precedence, standalone PDFs keep their key, cross-library origins fail", () => {
   const ref = { libraryID: 1, itemKey: "JJ4IWYH8", attachmentKey: "WYFP449A" };
@@ -94,7 +109,7 @@ test("attachment parent takes precedence, standalone PDFs keep their key, cross-
 test("lsof check is shared in flight and cached on success, retries offline errors, distinguishes wrong PID", async () => {
   const { listenerGuard } = await import("../../src/zotero/t3-host.ts");
   let calls = 0;
-  const guard = listenerGuard(async (cmd, args, opts) => {
+  const guard = listenerGuard(PIN, async (cmd, args, opts) => {
     assert.equal(cmd, "/bin/sh");
     assert.equal(args[0], "-c");
     assert(args[1]?.includes("/usr/sbin/lsof"));
@@ -115,7 +130,7 @@ test("lsof check is shared in flight and cached on success, retries offline erro
 });
 
 test("pinned foreign chips carry their own keys without taking over the reader prefix", () => {
-  const s = prefix(
+  const s = prefix(PIN,
     { key: "1:CM6LVVL5", title: "A", attachmentKey: "WYFP449A" },
     {
       draftRevision: 0,
@@ -154,6 +169,7 @@ test("Trial doctor reports CLI independently when T3 is offline", async () => {
         },
       } as never,
       trial: {
+        config: PIN,
         validate: async () => {},
         health: async () => {
           throw Error("offline");
@@ -172,7 +188,7 @@ test("Trial doctor reports CLI independently when T3 is offline", async () => {
 
 test("sanitizeTrialHint rewrites bare zotero-cli reader hints to the Trial wrapper only", () => {
   const bare = "In this PDF: 4 annotations (2 highlights, 2 areas). Read them with `zotero-cli annotations list --item-key CM6LVVL5` if useful.";
-  const rewritten = sanitizeTrialHint(bare);
+  const rewritten = sanitizeTrialHint(bare, CLI);
   assert.equal(
     rewritten,
     `In this PDF: 4 annotations (2 highlights, 2 areas). Read them with \`"${CLI}" annotations list --item-key CM6LVVL5\` if useful.`,
@@ -180,7 +196,7 @@ test("sanitizeTrialHint rewrites bare zotero-cli reader hints to the Trial wrapp
   assert.equal(sanitizeTrialHint(rewritten), rewritten);
   assert.equal(sanitizeTrialHint("Plain text without a hint."), "Plain text without a hint.");
 
-  const s = prefix(
+  const s = prefix(PIN,
     { key: "1:CM6LVVL5", title: "Paper", attachmentKey: "WYFP449A" },
     {
       draftRevision: 1,

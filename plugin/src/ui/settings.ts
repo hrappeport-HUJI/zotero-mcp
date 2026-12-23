@@ -4,13 +4,14 @@
 import type { Appearance, BackendId, BackendStatus, Catalog, PanelSettings, SettingsHost } from "../types.ts";
 import type { Look } from "./appearance.ts";
 import { clear, env, errMessage, h, icon, isMac } from "./dom.ts";
-import { LANGUAGES, effective, modeHelp, ownProviders, setAuth, setFlag, setFolder, setPerBackend, shortPath, shortcuts } from "./settings-model.ts";
-import type { FlagKey } from "./settings-model.ts";
+import { LANGUAGES, chooseBackend, effective, modeHelp, ownProviders, setAuth, setFlag, setFolder, setPerBackend, shortPath, shortcuts } from "./settings-model.ts";
+import type { FlagKey, ProviderId } from "./settings-model.ts";
 import { confirmAction, hint, radios, row, section, seg, select, selectField, sub, switchRow } from "./settings-parts.ts";
 import { appearanceCard } from "./settings-look.ts";
 import { skillsCard } from "./settings-skills.ts";
 import { customAgentEditor } from "./settings-custom.ts";
-import { BACKEND_LABEL, BACKENDS, frame } from "./views.ts";
+import { T3_HISTORY_NOTE, t3Choice, t3TranslateNote } from "./settings-t3.ts";
+import { BACKEND_LABEL, BACKENDS, frame, providerLabel, providers } from "./views.ts";
 import { UI_LANGUAGES, t, uiLanguageFor } from "../i18n.ts";
 
 type CatState = { state: "loading" } | { state: "ok"; catalog: Catalog } | { state: "error"; error: string };
@@ -75,6 +76,12 @@ export function settingsView(host: SettingsHost, o: SettingsDeps): { el: HTMLEle
   const appearance = appearanceCard(host, o.look, saveLook, () => render(), language);
   const skills = skillsCard(host, { save, rerender: () => render(), ...(o.createSkill ? { createSkill: o.createSkill } : {}) });
   const customEditor = customAgentEditor(() => host.getSettings(), save);
+  const t3 = t3Choice(host, { rerender: () => render(), saved: () => { o.changed(); flash(); render(); } });
+  const pickAgent = (id: string) => {
+    if (id === "t3") { keyMsg = ""; t3.pick(); return; }
+    t3.drop();
+    void save(chooseBackend(host.getSettings(), id as BackendId));
+  };
   const flag = (key: FlagKey, label: string, help: string) => switchRow(label, help, host.getSettings()[key], (on) => void save(setFlag(key, on)));
 
   /** Read the backend's catalog once: what a chat's session already said if the host kept it, else by asking (which starts the agent). */
@@ -89,11 +96,25 @@ export function settingsView(host: SettingsHost, o: SettingsDeps): { el: HTMLEle
     ).finally(render);
   }
 
+  /** With T3 on, only what is already known of the ACP agent's catalog (the Translate models): nothing is started for it. */
+  const peeked = new Set<BackendId>();
+  function peekCatalog(b: BackendId) {
+    if (peeked.has(b) || cats.has(b)) return;
+    peeked.add(b);
+    void host.runtime.cached?.(b).then((catalog) => { if (catalog && !cats.has(b)) { cats.set(b, { state: "ok", catalog }); render(); } }, () => {});
+  }
+
   // ───────────── sections ─────────────
+
+  const agentPicker = (sts: BackendStatus[] | null, shown: ProviderId) =>
+    seg(t("common.agent"), providers(t3.visible).map((id) => ({ id, label: providerLabel(id), title: id === "t3" ? t3.statusText() : sts?.find((x) => x.id === id && !x.available)?.reason })), shown, pickAgent);
 
   function agent(s: PanelSettings): HTMLElement {
     const b = s.backend;
+    if (t3.locked) return section(t("common.agent"), t("settings.agent.desc"), t3.card());
+    const shown = t3.shown();
     const sts = o.statuses();
+    if (shown === "t3") return section(t("common.agent"), t("settings.agent.desc"), agentPicker(sts, shown), t3.card());
     const cur = sts?.find((x) => x.id === b);
     const cat = cats.get(b);
     const parts: HTMLElement[] = [];
@@ -124,7 +145,7 @@ export function settingsView(host: SettingsHost, o: SettingsDeps): { el: HTMLEle
       }
     }
     return section(t("common.agent"), t("settings.agent.desc"),
-      seg(t("common.agent"), BACKENDS.map((id) => ({ id, label: BACKEND_LABEL[id], title: sts?.find((x) => x.id === id && !x.available)?.reason })), b, (id) => void save({ backend: id as BackendId })),
+      agentPicker(sts, shown),
       hint(sts ? (cur?.available ? t("settings.agent.ready", { agent: cur.label }) : t("settings.agent.notReady", { agent: cur?.label ?? BACKEND_LABEL[b], reason: cur?.reason ?? t("health.notFound") })) : t("settings.agent.looking")),
       b === "custom" ? customEditor() : signIn(s),
       parts.length ? h("div.fields", null, ...parts) : null,
@@ -171,7 +192,7 @@ export function settingsView(host: SettingsHost, o: SettingsDeps): { el: HTMLEle
       h("div.fields", null,
         selectField(t("settings.translate.into"), LANGUAGES.map((l) => ({ id: l.id, label: l.label })), s.translateTo, (id) => void save({ translateTo: id })),
         selectField(t("settings.model"), [{ id: "", label: t("settings.translate.fastest") }, ...list.map((m) => ({ id: m.id, label: m.name }))], chosen, (id) => void save(setPerBackend(s, "translateModel", b, id)))),
-      hint(t("settings.translate.runsOn", { agent: BACKEND_LABEL[b] })));
+      hint(t3.shown() === "t3" ? t3TranslateNote(BACKEND_LABEL[b]) : t("settings.translate.runsOn", { agent: BACKEND_LABEL[b] })));
   }
 
   function folder(s: PanelSettings): HTMLElement {
@@ -193,8 +214,10 @@ export function settingsView(host: SettingsHost, o: SettingsDeps): { el: HTMLEle
     return section(t("settings.data"), t("settings.data.desc"),
       h("div.datarow", null,
         confirmAction({ label: t("settings.data.clear"), ask: t("settings.data.clearAsk"), yes: t("settings.data.clearYes"), danger: true, run: async () => { o.cleared?.(); await host.clearHistory(); o.changed(); return t("settings.data.cleared"); } }),
-        confirmAction({ label: t("settings.data.reset"), ask: t("settings.data.resetAsk"), yes: t("settings.data.resetYes"), danger: true, run: async () => { await host.resetSettings(); cats.clear(); o.look.setImage(null); o.changed(); render(); return t("settings.data.wasReset"); } })),
-      hint(t("settings.data.hint")));
+        confirmAction({ label: t("settings.data.reset"), ask: t("settings.data.resetAsk"), yes: t("settings.data.resetYes"), danger: true, run: async () => { await host.resetSettings(); t3.drop(); cats.clear(); o.look.setImage(null); o.changed(); render(); return t("settings.data.wasReset"); } })),
+      hint(t("settings.data.hint")),
+      t3.shown() === "t3" ? hint(T3_HISTORY_NOTE) : null,
+      t3.shown() === "t3" && keyMsg ? h("p.sec__hint", { role: "status" }, keyMsg) : null); // elsewhere the chat folder card says it
   }
 
   function about(s: PanelSettings): HTMLElement {
@@ -207,7 +230,9 @@ export function settingsView(host: SettingsHost, o: SettingsDeps): { el: HTMLEle
     const s = host.getSettings();
     const source = JSON.stringify(s.customAgent);
     if (source !== customSource) { customSource = source; cats.delete("custom"); }
-    if (s.backend !== "custom" && (!o.catalogReady || o.catalogReady(s.backend))) loadCatalog(s.backend);
+    const onT3 = t3.shown() === "t3";
+    if (onT3) peekCatalog(s.backend);
+    else if (s.backend !== "custom" && (!o.catalogReady || o.catalogReady(s.backend))) loadCatalog(s.backend);
     // Rebuilding the page must not drop the keyboard user's place: refocus the control that had focus.
     const focused = (body.getRootNode() as ShadowRoot).activeElement as HTMLElement | null;
     const fid = focused && body.contains(focused) ? focused.dataset.fid : undefined;
@@ -228,6 +253,7 @@ export function settingsView(host: SettingsHost, o: SettingsDeps): { el: HTMLEle
         flag("attachAreas", t("settings.context.areas"), t("settings.context.areasHint")),
       ),
       section(t("settings.chat"), t("settings.chat.desc"),
+        onT3 ? null : flag("chatPerPaper", "One chat per paper", "Switching PDF tabs opens that paper's latest chat, or starts a fresh one for a new paper. Turn off to keep one chat across papers."),
         flag("enterToSend", t("settings.chat.enter"), s.enterToSend ? t("settings.chat.enterOn") : t("settings.chat.enterOff")),
         flag("scrollOnSend", t("settings.chat.scroll"), t("settings.chat.scrollHint")),
         flag("showThinking", t("settings.chat.thinking"), t("settings.chat.thinkingHint")),
@@ -243,7 +269,7 @@ export function settingsView(host: SettingsHost, o: SettingsDeps): { el: HTMLEle
           hint(t("settings.chat.titleSourceHint")),
         ),
       ),
-      translate(s), skills(), folder(s), data(), about(s),
+      translate(s), ...(onT3 ? [] : [skills(), folder(s)]), data(), about(s),
       h("div.set__saved", { role: "status", "aria-live": "polite" }, h("span", null, saved)));
     if (scroller) {
       scroller.scrollTop = top;

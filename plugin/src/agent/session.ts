@@ -9,11 +9,11 @@
 // - An agent->client request that goes unanswered stalls the agent: permission requests are answered
 //   through respondPermission(), cancel() answers all pending ones "cancelled", close() too.
 // - The model is sent explicitly after session/new / session/load (a bridge's default may be old).
-import type { AgentSession, BackendId, ChatEvent, ModeOption, ModelOption, PermissionOption, PromptInput, StartOpts, ToolKind, ToolStatus, Usage } from "../types.ts";
+import type { AgentSession, BackendId, ChatEvent, ModeOption, ModelOption, PermissionOption, PromptInput, ReplayedTurn, StartOpts, ToolKind, ToolStatus, Usage } from "../types.ts";
 import type { AcpClient, InitializeResult } from "./acp.ts";
 import type { BackendSpec } from "./backends.ts";
 import { withBrief } from "./brief.ts";
-import { JsonRpcError, MethodNotFound, ResumeError } from "./jsonrpc.ts";
+import { ActiveWriterError, JsonRpcError, MethodNotFound, ResumeError, isActiveWriter } from "./jsonrpc.ts";
 import { t } from "../i18n.ts";
 
 type Obj = Record<string, unknown>;
@@ -255,10 +255,41 @@ interface PendingPermission {
   resolve: (response: Obj) => void;
 }
 
+/** Updates that describe the session rather than a turn: kept from a session/load replay. */
+const SESSION_FACTS = new Set(["config_option_update", "current_mode_update", "available_commands_update", "usage_update", "session_info_update"]);
+
+const REPLAY_WRAPPERS = /<(system-reminder|zotero-context|zotero-panel-brief|environment_context|permissions instructions)\b[^>]*>[\s\S]*?<\/\1>/gi;
+function cleanReplayedUser(raw: string, hasImage: boolean): string {
+  const stripped = raw.replace(REPLAY_WRAPPERS, "").trim();
+  return stripped || (hasImage ? "[Image]" : "");
+}
+
+function mergeToolUpdate(tools: Map<string, ToolState>, update: Obj, kind: "tool_call" | "tool_call_update"): { id: string; state: ToolState } | null {
+  const id = str(update["toolCallId"]);
+  if (!id) return null;
+  const prev = tools.get(id);
+  const name = toolNameOf(update) ?? prev?.name;
+  const status = toolStatusOf(update["status"]) ?? prev?.status ?? (kind === "tool_call" ? "pending" : "running");
+  const state: ToolState = {
+    title: str(update["title"]) ?? prev?.title ?? name ?? "Tool",
+    kind: toolKindOf(update["kind"]) ?? prev?.kind ?? "other",
+    status,
+    ...(isEmptyInput(update["rawInput"]) ? (prev?.input !== undefined ? { input: prev.input } : {}) : { input: update["rawInput"] }),
+    ...(outputOf(update) !== undefined ? { output: outputOf(update)! } : prev?.output !== undefined ? { output: prev.output } : {}),
+    ...(name ? { name } : {}),
+  };
+  tools.set(id, state);
+  return { id, state };
+}
+
 export class AcpAgentSession implements AgentSession {
   readonly sessionId: string;
   readonly backend: BackendId;
   readonly supportsImages: boolean;
+  /** Distinct user turns the bridge replayed during session/load; set only on a resumed session. */
+  replayedTurns?: number;
+  /** Replayed turns captured during session/load, in order; set only on a resumed session. */
+  replayedHistory?: ReplayedTurn[];
   #client: AcpClient;
   #spec: BackendSpec;
   /** The brief to put ahead of the first prompt (bridges with no system-prompt hook), until it is sent. */
@@ -282,6 +313,8 @@ export class AcpAgentSession implements AgentSession {
   #defaultModel: string | undefined;
   #closed = false;
   #cancelled = false;
+  /** The agent's title for the conversation, when it came before anyone listened (a resume replays it). */
+  #pendingTitle: string | undefined;
 
   private constructor(client: AcpClient, spec: BackendSpec, sessionId: string, init: InitializeResult, catalog: Offers, firstPromptBrief: string | undefined) {
     this.#client = client;
@@ -311,18 +344,96 @@ export class AcpAgentSession implements AgentSession {
         : { _meta: { systemPrompt: { append: opts.brief }, ...(opts.ephemeral ? { claudeCode: { options: { persistSession: false } } } : {}) } };
       let sessionId: string;
       let res: Obj;
+      let replay: { turns: number; history: ReplayedTurn[]; facts: Map<string, Obj> } | undefined;
       if (opts.resumeSessionId) {
         // Replayed history arrives as session/update notifications before this resolves; no turn is
-        // running, so none of it is emitted. A custom agent that does not advertise loadSession gets no session/load (it
-        // might never answer it): the chat goes on in a fresh session. The built-in bridges are measured and keep their path.
+        // running, so none of it is emitted live. Capture each turn so Chat can import newer external
+        // exchanges when returning to Zotero, and keep session-level facts for the session itself.
         if (spec.id === "custom" && !init.agentCapabilities?.loadSession) throw new ResumeError("the agent cannot load a saved session");
+        const resumeId = opts.resumeSessionId;
+        let inUser = false;
+        const history: ReplayedTurn[] = [];
+        let cur: { rawUser: string; hasImage: boolean; tools: Map<string, ToolState>; events: ChatEvent[]; toolIdx: Map<string, number> } | null = null;
+        const flush = () => {
+          if (!cur) return;
+          const text = cleanReplayedUser(cur.rawUser, cur.hasImage);
+          if (text || cur.events.length) history.push({ text, events: cur.events });
+          cur = null;
+        };
+        // The latest of each kind of session-level fact (a long history must never push the commands or the title out). A
+        // later one replaces an earlier one and moves to the end, so they are applied in the order their last copies came.
+        const facts = new Map<string, Obj>();
+        const off = client.onUpdate((u, sid) => {
+          if (sid !== undefined && sid !== resumeId) return;
+          const k = u["sessionUpdate"];
+          if (typeof k === "string" && SESSION_FACTS.has(k)) {
+            // A title cleared later ("clear" is ignored when applied) must not drop the one the conversation had.
+            if (!(k === "session_info_update" && !str(u["title"]))) { facts.delete(k); facts.set(k, u); }
+            return;
+          }
+          if (k === "user_message_chunk") {
+            if (!inUser) {
+              flush();
+              cur = { rawUser: "", hasImage: false, tools: new Map(), events: [], toolIdx: new Map() };
+              inUser = true;
+            }
+            const t = textOf(u["content"]);
+            if (t) cur!.rawUser += t;
+            if (asObj(u["content"])?.["type"] === "image") cur!.hasImage = true;
+            return;
+          }
+          inUser = false;
+          if (!cur) return;
+          if (k === "agent_message_chunk") {
+            const notify = asObj(asObj(u["_meta"])?.["piAcp"])?.["notify"];
+            const text = textOf(u["content"]);
+            if (!text) return;
+            if (notify !== undefined) {
+              cur.events.push({ t: "notice", level: "info", message: text.trim(), ...(/compaction finished/i.test(text) ? { compacted: true } : {}) });
+            } else {
+              const prev = cur.events.at(-1);
+              if (prev?.t === "text") prev.delta += text;
+              else cur.events.push({ t: "text", turn: "", delta: text });
+            }
+          } else if (k === "agent_thought_chunk") {
+            const text = textOf(u["content"]);
+            if (!text) return;
+            const prev = cur.events.at(-1);
+            if (prev?.t === "thought") prev.delta += text;
+            else cur.events.push({ t: "thought", turn: "", delta: text });
+          } else if (k === "plan") {
+            const entries = objs(u["entries"]).map((e) => ({
+              content: String(e["content"] ?? ""),
+              status: e["status"] === "completed" || e["status"] === "in_progress" ? (e["status"] as "completed" | "in_progress") : ("pending" as const),
+            }));
+            cur.events.push({ t: "plan", turn: "", entries });
+          } else if (k === "tool_call" || k === "tool_call_update") {
+            const merged = mergeToolUpdate(cur.tools, u, k);
+            if (!merged) return;
+            const ev: ToolEvent = { t: "tool", turn: "", id: merged.id, ...merged.state };
+            const idx = cur.toolIdx.get(merged.id);
+            if (idx !== undefined) cur.events[idx] = ev;
+            else { cur.toolIdx.set(merged.id, cur.events.length); cur.events.push(ev); }
+          } else if (k === "notice") {
+            const text = [str(u["title"]), str(u["description"])].filter(Boolean).join(": ");
+            if (text) cur.events.push({ t: "notice", level: u["severity"] === "error" ? "error" : u["severity"] === "warning" ? "warn" : "info", message: text });
+          } else if (k === "compaction_update" && u["status"] === "completed") {
+            cur.events.push({ t: "notice", level: "info", message: t("agent.compacted"), compacted: true });
+          }
+        });
         try {
-          res = asObj(await client.request("session/load", { sessionId: opts.resumeSessionId, cwd: opts.cwd, mcpServers: [], ...meta })) ?? {};
+          res = asObj(await client.request("session/load", { sessionId: resumeId, cwd: opts.cwd, mcpServers: [], ...meta })) ?? {};
         } catch (e) {
+          // Another client still holds the conversation: never a reason to start over in a fresh session.
+          if (isActiveWriter(e)) throw new ActiveWriterError((e as Error).message);
           // The agent answered, and the answer is no (it pruned the session, or loads none): not a dead bridge or a timeout.
           throw e instanceof JsonRpcError ? new ResumeError(e.message) : e;
+        } finally {
+          off();
         }
-        sessionId = opts.resumeSessionId;
+        flush();
+        sessionId = resumeId;
+        replay = { turns: history.length, history, facts };
       } else {
         res = asObj(await client.request("session/new", { cwd: opts.cwd, mcpServers: [], ...meta })) ?? {};
         const id = str(res["sessionId"]);
@@ -331,6 +442,16 @@ export class AcpAgentSession implements AgentSession {
       }
       const session = new AcpAgentSession(client, spec, sessionId, init, readCatalog(res, spec), spec.briefVia === "first-prompt" && !opts.resumeSessionId ? opts.brief : undefined);
       session.#banner = str(asObj(asObj(res["_meta"])?.["piAcp"])?.["startupInfo"]);
+      if (replay) {
+        session.replayedTurns = replay.turns;
+        session.replayedHistory = session.#banner === undefined
+          ? replay.history
+          : replay.history.map((turn) => ({
+            ...turn,
+            events: turn.events.filter((ev) => !(ev.t === "text" && ev.delta === session.#banner)),
+          }));
+        for (const u of replay.facts.values()) session.#onUpdate(u); // no turn runs: only the session-level facts count, as before
+      }
       // A resumed session reports the model it had, not the agent's default.
       if (!opts.resumeSessionId) session.#defaultModel = session.currentModel();
       if (opts.model && opts.model !== session.currentModel()) {
@@ -491,6 +612,12 @@ export class AcpAgentSession implements AgentSession {
 
   on(listener: (ev: ChatEvent) => void): () => void {
     this.#listeners.add(listener);
+    // A title that came before anyone listened (replayed by session/load) goes to the first listener.
+    const title = this.#pendingTitle;
+    if (title !== undefined) {
+      this.#pendingTitle = undefined;
+      try { listener({ t: "session_title", title }); } catch { /* a UI bug must not break the session */ }
+    }
     return () => this.#listeners.delete(listener);
   }
 
@@ -719,7 +846,9 @@ export class AcpAgentSession implements AgentSession {
       // fact, not a turn event: it counts whenever it arrives, and an empty/null title (the protocol's "clear") is ignored —
       // the saved chat's fallback title stays rather than being wiped.
       const title = str(update["title"]);
-      if (title) this.#emit({ t: "session_title", title });
+      if (!title) return;
+      if (!this.#listeners.size) this.#pendingTitle = title; // kept for on(): nobody would hear it now
+      else this.#emit({ t: "session_title", title });
       return;
     }
 
@@ -770,22 +899,10 @@ export class AcpAgentSession implements AgentSession {
   // NOTE: session_info_update is handled above, in the session-level section: it is not a turn event.
 
   #onTool(turn: { id: string; tools: Map<string, ToolState> }, update: Obj, kind: "tool_call" | "tool_call_update"): void {
-    const id = str(update["toolCallId"]);
-    if (!id) return;
-    const prev = turn.tools.get(id);
-    const name = toolNameOf(update) ?? prev?.name;
-    const status = toolStatusOf(update["status"]) ?? prev?.status ?? (kind === "tool_call" ? "pending" : "running");
-    const next: ToolState = {
-      title: str(update["title"]) ?? prev?.title ?? name ?? "Tool",
-      kind: toolKindOf(update["kind"]) ?? prev?.kind ?? "other",
-      status,
-      ...(isEmptyInput(update["rawInput"]) ? (prev?.input !== undefined ? { input: prev.input } : {}) : { input: update["rawInput"] }),
-      ...(outputOf(update) !== undefined ? { output: outputOf(update)! } : prev?.output !== undefined ? { output: prev.output } : {}),
-      ...(name ? { name } : {}),
-    };
-    turn.tools.set(id, next);
+    const merged = mergeToolUpdate(turn.tools, update, kind);
+    if (!merged) return;
     // Always the merged state: an upsert by id must never lose the title or input a later update omits.
-    const ev: ToolEvent = { t: "tool", turn: turn.id, id, ...next };
+    const ev: ToolEvent = { t: "tool", turn: turn.id, id: merged.id, ...merged.state };
     this.#emit(ev);
   }
 }

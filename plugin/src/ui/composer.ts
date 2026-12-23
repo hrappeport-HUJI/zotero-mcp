@@ -12,6 +12,8 @@ import type { RingInfo } from "./ring.ts";
 import { SlashMenu } from "./slash.ts";
 import type { SlashItem } from "./slash.ts";
 import { t } from "../i18n.ts";
+import { T3FiguresPopover } from "./t3-figures-ui.ts";
+import type { FiguresPopoverCallbacks } from "./t3-figures-ui.ts";
 
 export type { Choices, SlashItem };
 
@@ -45,6 +47,13 @@ export interface ComposerOpts {
   onCompact(): void;
   /** What the `/` menu lists, read each time it opens. */
   slashItems(): Promise<SlashItem[]>;
+  /** Auto-attach of live PDF selections and figures: with these the toolbar shows the Auto pill. */
+  isAutoAttach?(): boolean;
+  onToggleAutoAttach?(): void;
+  /** The reader's figure picker (a toolbar button), when the host lists and renders figures. */
+  figures?: FiguresPopoverCallbacks;
+  /** A picture tile was clicked: the host shows it (lightbox, crop). Without this, the composer's own preview. */
+  onPreviewChip?(chip: ContextChip, from: HTMLElement): void;
 }
 
 const B64 = /^[A-Za-z0-9+/]+={0,2}$/;
@@ -68,6 +77,10 @@ export class Composer {
   private longNote: HTMLElement;
   private noteDismissed = false;
   private slash: SlashMenu;
+  private autoBtn: HTMLButtonElement | null = null;
+  private figPop: T3FiguresPopover | null = null;
+  private dragDepth = 0;
+  private figHover = false;
 
   private opts: ComposerOpts;
 
@@ -97,9 +110,14 @@ export class Composer {
       h("button.lnk", { type: "button", onclick: () => opts.onNewChat() }, icon("plus"), t("common.newChat")),
       h("button.chip__btn", { type: "button", "aria-label": t("common.dismiss"), title: t("common.dismiss"), onclick: () => { this.noteDismissed = true; this.longNote.hidden = true; } }, icon("close")));
 
+    if (opts.onToggleAutoAttach) {
+      this.autoBtn = h("button.cauto", { type: "button", "aria-pressed": "false", onclick: () => { opts.onToggleAutoAttach?.(); this.syncAuto(); } }, icon("link"), h("span.cauto__t", null, "Auto")) as HTMLButtonElement;
+      this.syncAuto();
+    }
+    if (opts.figures) this.figPop = new T3FiguresPopover(this.el, opts.figures);
     const b = this.pickers.buttons;
     append(this.el, [this.pop.el, this.longNote, this.chipsEl, this.ta,
-      h("div.ctools", null, this.plusBtn, b.model, h("span.ctools__fill"), this.ring.el, b.mode, this.sendBtn)]);
+      h("div.ctools", null, this.plusBtn, this.figPop?.button, this.autoBtn, b.model, h("span.ctools__fill"), this.ring.el, b.mode, this.sendBtn)]);
     this.wireDrop();
     env.doc.addEventListener("pointerdown", this.outside, true);
     this.syncSend();
@@ -108,11 +126,10 @@ export class Composer {
   /** The whole card is the drop target. The overlay is absolute, so nothing shifts while dragging. */
   private wireDrop(): void {
     this.el.appendChild(h("div.dropveil", { "aria-hidden": "true" }, icon("plus"), t("composer.drop")));
-    let depth = 0;
-    const off = () => { depth = 0; this.el.classList.remove("composer--drop"); };
-    this.el.addEventListener("dragenter", (e) => { e.preventDefault(); depth++; this.el.classList.add("composer--drop"); });
+    const off = () => { this.dragDepth = 0; this.el.classList.toggle("composer--drop", this.figHover); };
+    this.el.addEventListener("dragenter", (e) => { e.preventDefault(); this.dragDepth++; this.el.classList.add("composer--drop"); });
     this.el.addEventListener("dragover", (e) => { e.preventDefault(); if (e.dataTransfer) e.dataTransfer.dropEffect = "copy"; });
-    this.el.addEventListener("dragleave", () => { if (--depth <= 0) off(); });
+    this.el.addEventListener("dragleave", () => { if (--this.dragDepth <= 0) off(); });
     this.el.addEventListener("drop", (e) => {
       e.preventDefault();
       off();
@@ -120,7 +137,21 @@ export class Composer {
     });
   }
 
-  dispose(): void { env.doc.removeEventListener("pointerdown", this.outside, true); }
+  dispose(): void { env.doc.removeEventListener("pointerdown", this.outside, true); this.figPop?.dispose(); }
+
+  /** A figure is being dragged from the reader (another frame, so no dragenter here): show the drop veil meanwhile. */
+  setDropHover(active: boolean): void { this.figHover = active; this.el.classList.toggle("composer--drop", active || this.dragDepth > 0); }
+
+  /** The figure picker's button: shown only while there is a paper whose figures can be listed. */
+  setFiguresAvailable(on: boolean): void { this.figPop?.setAvailable(on); }
+
+  syncAuto(): void {
+    const b = this.autoBtn;
+    if (!b) return;
+    const on = !!this.opts.isAutoAttach?.();
+    b.setAttribute("aria-pressed", String(on));
+    b.title = `Auto-attach PDF selections & figures: ${on ? "On" : "Off"}`;
+  }
 
   private outside = (e: Event): void => {
     const path = e.composedPath();
@@ -176,7 +207,7 @@ export class Composer {
     const label = c.label || t("chip.area");
     const img = src ? h("img.thumb__img", { src, alt: "" }) : h("span.thumb__none", null, icon("area"));
     return h("div.thumb", { title: label },
-      src ? h("button.thumb__main", { type: "button", "aria-label": t("chip.preview", { label }), onclick: (e: Event) => this.preview(c, src, e.currentTarget as HTMLElement) }, img)
+      src ? h("button.thumb__main", { type: "button", "aria-label": t("chip.preview", { label }), onclick: (e: Event) => { const from = e.currentTarget as HTMLElement; if (this.opts.onPreviewChip) this.opts.onPreviewChip(c, from); else this.preview(c, src, from); } }, img)
         : h("div.thumb__main", { role: "img", "aria-label": label }, img),
       h("button.thumb__x", { type: "button", "aria-label": t("chip.remove", { label }), title: t("common.remove"), onclick: () => this.opts.onRemoveChip(c) }, icon("close")));
   }

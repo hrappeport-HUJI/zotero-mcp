@@ -1,4 +1,4 @@
-import type { ReadingPort } from "./t3/contracts.ts";
+import type { AttachmentImage, DraggedFigure, FigureCandidate, PaperKey, ReadingPort } from "./t3/contracts.ts";
 
 // The contract between the three layers of the chat plugin. Read plugin/DESIGN.md first.
 //
@@ -56,6 +56,8 @@ export type ChipSummary = Pick<ContextChip, "id" | "kind" | "label" | "ref"> & {
   attachmentId?: string;
   /** Image slot index within its sent message (for local cache lookup). */
   slot?: number;
+  /** Local ID of a sent image saved by `ReadingHost.saveSentImage`, for lazy thumbnails. */
+  imageId?: string;
 };
 
 // ───────────────────────────── Transcript events ─────────────────────────────
@@ -103,6 +105,51 @@ export type ChatEvent =
 export type BuiltinBackendId = "claude-code" | "codex" | "pi" | "opencode";
 export type BackendId = BuiltinBackendId | "custom";
 export type BackendValues<T> = Record<BuiltinBackendId, T> & Partial<Record<"custom", T>>;
+
+export type T3RuntimeMode = "approval-required" | "auto-accept-edits" | "auto" | "full-access";
+
+export interface T3Settings {
+  enabled: boolean;
+  environmentId: string;
+  projectId: string;
+  workspaceRoot: string;
+  projectName?: string;
+  runtimeMode: T3RuntimeMode;
+  /** Optional local Obsidian vault root (off when empty/omitted). */
+  notebookRoot?: string;
+}
+
+export interface T3ProjectSummary {
+  readonly id: string;
+  readonly name: string;
+  readonly workspaceRoot: string;
+}
+
+export type T3DetectState = "not-installed" | "node-missing" | "not-running" | "unsupported" | "needs-project" | "ready";
+
+export interface T3Status {
+  readonly supported: boolean;
+  readonly state: T3DetectState;
+  readonly detail?: string;
+  readonly version?: string;
+  readonly environmentId?: string;
+  readonly projectName?: string;
+}
+
+export interface T3DiscoveryResult {
+  readonly environmentId: string;
+  readonly serverVersion: string;
+  readonly projects: readonly T3ProjectSummary[];
+  /** Preselected from an existing matching `t3-papers.json`, else the sole project when length === 1. */
+  readonly suggestedProjectId?: string;
+}
+
+export interface T3SetupHost {
+  status(): Promise<T3Status>;
+  discover(): Promise<T3DiscoveryResult>;
+  validateNotebookRoot?(path: string): Promise<{ readonly ok: boolean; readonly reason?: string }>;
+  openT3App?(): Promise<void>;
+}
 
 /** A user-installed stdio ACP agent. Arguments are literal argv entries, never a shell command. */
 export interface CustomAgentConfig {
@@ -164,10 +211,22 @@ export interface PromptInput {
   images?: { mime: string; data: string }[];
 }
 
+/** One user/assistant exchange replayed by ACP `session/load`, ready to append when a chat continued elsewhere. */
+export interface ReplayedTurn {
+  /** User message with injected wrapper blocks (`<system-reminder>`, `<zotero-context>`, etc.) stripped. */
+  text: string;
+  /** Assistant events (`thought`, `text`, `tool`, `plan`, `notice`) belonging to this turn. */
+  events: ChatEvent[];
+}
+
 /** One running conversation with an agent. */
 export interface AgentSession {
   readonly sessionId: string;
   readonly backend: BackendId;
+  /** How many earlier turns the backend replayed when this session was resumed (session/load); absent for a fresh session. */
+  readonly replayedTurns?: number;
+  /** Replayed turns captured during `session/load`, in order; absent for a fresh session. */
+  readonly replayedHistory?: readonly ReplayedTurn[];
   readonly account?: string;
   readonly supportsImages: boolean;
   models(): ModelOption[];
@@ -306,6 +365,8 @@ export interface SkillHost {
 export interface PanelSettings {
   backend: BackendId;
   customAgent?: CustomAgentConfig;
+  /** Runtime T3 Code workspace binding (off by default). `backend` remains the last ACP agent (also used for Translate). */
+  t3?: T3Settings;
   /** Per backend; "" means the backend's own default. Ids are the backend's, so they are never shared between backends. */
   model: BackendValues<string>;
   mode: BackendValues<string>;
@@ -325,6 +386,8 @@ export interface PanelSettings {
   attachAreas: boolean;
   /** In T3 reading mode, automatically pull live PDF text selections and highlights/areas into composer context (default false — drag or click Add to chat instead). */
   t3AutoAttach?: boolean;
+  /** Automatically pull live PDF text selections and figures into composer context (any backend). Supersedes `t3AutoAttach`, read as its fallback. */
+  autoAttach?: boolean;
 
   // How the chat behaves.
   /** true: Enter sends, Shift+Enter is a newline. false: Cmd/Ctrl+Enter sends. */
@@ -340,6 +403,8 @@ export interface PanelSettings {
   welcomed: boolean;
   /** true: sending scrolls the feed to the newest message. false: the feed holds the reader's position (a reader at the bottom still follows the stream). */
   scrollOnSend: boolean;
+  /** Stock ACP: switching PDF tabs opens that paper's latest chat or starts a fresh one (default true). */
+  chatPerPaper: boolean;
   /** How a new chat is first named: the agent's own summary (falling back to the focused paper, then the question), the paper focused at the first question, or the question text. Snapshotted onto each chat when it is named. */
   titleSource: "agent" | "paper" | "question";
   /** Where new chats run: the agent's working directory, and where the zotero-cli skill is installed. "" = the default folder. */
@@ -385,6 +450,8 @@ export interface SavedSession {
   backend: BackendId;
   /** The folder the chat ran in. Agents find a session by its folder, so resuming (here or in a terminal) needs this one, not the current setting. */
   cwd: string;
+  /** The open paper (`libraryID:itemKey`) when this chat began, for per-paper chat switching. */
+  paperKey?: PaperKey;
   /** The bridge's session id, for session/load. */
   agentSessionId: string;
   updatedAt: number;
@@ -399,9 +466,50 @@ export interface DoctorCheck {
   fix?: { label: string; run: () => AsyncIterable<string> };
 }
 
+/** Where to continue a saved chat outside Zotero: always a terminal command, plus a desktop app when the backend has one. */
+export interface HandoffTarget {
+  readonly appLabel?: string;
+  /** e.g. `codex://threads/<id>` */
+  readonly appUrl?: string;
+  /** e.g. `cd '…' && claude --desktop --resume <id>` */
+  readonly desktopCmd?: string;
+  /** e.g. `cd '…' && claude --resume <id>` */
+  readonly terminalCmd: string;
+}
+
+/** Reader-side figure and image services, independent of the T3 backend. Every member is optional: a host offers what it can. */
+export interface ReadingHost {
+  listFigures?(opts?: { readonly pageIndex?: number }): Promise<readonly FigureCandidate[]>;
+  renderFigure?(candidate: {
+    readonly pageIndex: number;
+    readonly pageLabel: string;
+    readonly label: string;
+    readonly caption?: string;
+    readonly rect: readonly [number, number, number, number];
+    /** Optional source identity so Adjust-crop / cross-window drops always render from the originating PDF. */
+    readonly paperKey?: PaperKey;
+    readonly ref?: ZoteroRef;
+  }): Promise<ContextChip>;
+  onAttachFigure?(cb: (event: { readonly paperKey: PaperKey; readonly chip: ContextChip }) => void): () => void;
+  onLiveFigure?(cb: (event: { readonly paperKey: PaperKey; readonly chip: ContextChip } | null) => void): () => void;
+  onFigureDragHover?(cb: (active: boolean) => void): () => void;
+  consumeDraggedFigure?(): DraggedFigure | null;
+  saveSentImage?(sessionId: string, image: { readonly mime: string; readonly data: string }): Promise<string | null>;
+  loadSentImage?(sessionId: string, imageId: string): Promise<AttachmentImage | null>;
+  openExternalUrl?(url: string): Promise<boolean>;
+}
+
 /** What `ui/` needs from the outside world. Implemented by zotero/host.ts; ui/ ships a fake for preview and tests. */
 export interface PanelHost {
   t3?: ReadingPort;
+  /** True only in a compile-time locked `ZMC_T3_PROFILE=trial` build (cannot switch to ACP or change project). */
+  readonly t3Locked?: boolean;
+  t3Setup?: T3SetupHost;
+  /** Lazily start/obtain the T3 reading port for the saved `settings().t3` binding. */
+  openT3?(): Promise<ReadingPort>;
+  /** Release this panel window's lease on the T3 reading port (closes bridge when last lease ends). */
+  closeT3?(): Promise<void>;
+  reading?: ReadingHost;
   runtime: AgentRuntime;
   skills: SkillHost;
 
@@ -463,6 +571,8 @@ export interface PanelHost {
   removeImage(): Promise<void>;
   /** The shell command that continues a saved chat in a terminal, e.g. `cd "…" && claude --resume ID`; null when the backend has none. */
   resumeCommand(session: SavedSession): string | null;
+  /** Where to continue a saved chat: terminal command and, when the backend has one, its desktop app; null when the backend has none. */
+  handoffTarget?(session: SavedSession): HandoffTarget | null;
   /** Zotero's UI locale ("zh-CN"): the panel's language unless the setting names one. */
   locale(): string;
   /** "light" | "dark", and a callback for when Zotero's theme changes. */
@@ -474,7 +584,7 @@ export interface PanelHost {
 
 /** What the settings screen needs, and all that Zotero's Settings pane provides (zotero/settings-host.ts). */
 export type SettingsHost = Pick<PanelHost, "getSettings" | "setSettings" | "resetSettings" | "setApiKey" | "hasApiKey" | "clearHistory" | "revealWorkspace"
-  | "about" | "chooseFolder" | "chooseImage" | "loadImage" | "removeImage" | "locale" | "theme" | "onThemeChange" | "onSettingsChange" | "skills"> & { runtime: Pick<AgentRuntime, "detect" | "catalog" | "cached"> };
+  | "about" | "chooseFolder" | "chooseImage" | "loadImage" | "removeImage" | "locale" | "theme" | "onThemeChange" | "onSettingsChange" | "skills" | "t3Setup" | "t3Locked"> & { runtime: Pick<AgentRuntime, "detect" | "catalog" | "cached"> };
 
 /** The only function the UI layer exports to the bootstrap: render into a shadow root, return a disposer. `runPrompt` runs the prompt or skill pinned to that slot. */
 export type MountPanel = (root: ShadowRoot, host: PanelHost) => { dispose(): void; focusComposer(): void; runPrompt(slot: number): void };

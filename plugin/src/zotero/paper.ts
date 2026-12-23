@@ -40,7 +40,7 @@ export function aboutText(f: PaperFacts): string {
 }
 
 export const fullTextLine = (path: string, pages: number) =>
-  `Full text is at ${path} (${pages} page${pages === 1 ? "" : "s"}, page markers like [p.7]); read it with grep/sed or zotero-cli read for specific pages.`;
+  `Full text is at ${path} (${pages} page${pages === 1 ? "" : "s"}, page markers like [p.7] or [p.7 | label 343]); read it with grep/sed or zotero-cli read for specific pages.`;
 
 /** `3QW3D95Y-callaway-2021.txt`: the attachment key, then the first author and year (or the title's first words). */
 export function fileName(attKey: string, creator: string, year: string, title: string): string {
@@ -50,20 +50,76 @@ export function fileName(attKey: string, creator: string, year: string, title: s
 }
 
 /** The file's first line: what it is, how pages are marked, and the PDF it was made from (size and mtime: the cache key). */
-export const headLine = (o: { title: string; itemKey: string; attKey: string; pages: number; source: string }) =>
-  `Full text of "${squash(o.title)}" (item ${o.itemKey}, PDF ${o.attKey}), ${o.pages} pages; a line [p.N] starts page N, as zotero-cli read and citations count pages. Source: ${o.source}.`;
+export const headLine = (o: { title: string; itemKey: string; attKey: string; pages: number; source: string; labelSummary?: string }) =>
+  `Full text of "${squash(o.title)}" (item ${o.itemKey}, PDF ${o.attKey}), ${o.pages} pages${o.labelSummary ? ` (${o.labelSummary})` : ""}; a line [p.N] starts page N, as zotero-cli read and citations count pages. Source: ${o.source}.`;
 
 export function parseHead(text: string): { pages: number; source: string } | null {
-  const m = /^Full text of .*?, (\d+) pages; a line \[p\.N\] starts page N, .*Source: (.+)\.$/.exec(text.split("\n", 1)[0] ?? "");
+  const m = /^Full text of .*?, (\d+) pages(?: \(labels? [^)]+\))?; a line \[p\.N\] starts page N, .*Source: (.+)\.$/.exec(text.split("\n", 1)[0] ?? "");
   return m ? { pages: Number(m[1]), source: m[2]! } : null;
 }
 
-/** Zotero's text of a PDF (pages end with a form feed) as page-marked text: `[p.N]` above page N, 1-based like the reader's page positions. */
+export const cleanLabel = (s: string) => squash(s).replace(/[\[\]|()]/g, "");
+
+export function inferPageLabels(
+  pageCount: number,
+  readerLabels?: readonly (string | null | undefined)[],
+  hint?: { readonly pageIndex: number; readonly pageLabel?: string | null },
+): string[] {
+  if (pageCount <= 0) return [];
+  const hasReader = !!readerLabels?.length && readerLabels.some((l) => typeof l === "string" && cleanLabel(l).length > 0);
+  if (hasReader) {
+    return Array.from({ length: pageCount }, (_, i) => {
+      const raw = readerLabels![i];
+      const cleaned = typeof raw === "string" ? cleanLabel(raw) : "";
+      return cleaned || String(i + 1);
+    });
+  }
+  const hintLabel = typeof hint?.pageLabel === "string" ? cleanLabel(hint.pageLabel) : "";
+  if (hint && Number.isInteger(hint.pageIndex) && hint.pageIndex >= 0 && hint.pageIndex < pageCount && hintLabel) {
+    if (/^\d+$/.test(hintLabel)) {
+      const base = Number(hintLabel) - hint.pageIndex;
+      if (base >= 1) return Array.from({ length: pageCount }, (_, i) => String(base + i));
+    }
+    return Array.from({ length: pageCount }, (_, i) => (i === hint.pageIndex ? hintLabel : String(i + 1)));
+  }
+  return Array.from({ length: pageCount }, (_, i) => String(i + 1));
+}
+
+export function formatLabelSummary(labels: readonly string[]): string {
+  if (!labels.length || !labels.some((l, i) => l !== String(i + 1))) return "";
+  if (labels.length === 1) return `label ${labels[0]} ↔ p.1`;
+  return `labels ${labels[0]}–${labels.at(-1)} ↔ p.1–${labels.length}`;
+}
+
+export function pageMarker(index: number, label?: string): string {
+  const cleaned = label ? cleanLabel(label) : "";
+  return cleaned && cleaned !== String(index + 1) ? `[p.${index + 1} | label ${cleaned}]` : `[p.${index + 1}]`;
+}
+
+export function pageTag(index: number, label?: string): string {
+  const cleaned = label ? cleanLabel(label) : "";
+  return cleaned && cleaned !== String(index + 1) ? `p.${index + 1} (label ${cleaned})` : `p.${index + 1}`;
+}
+
+export function markPagesWithLabels(
+  rawText: string,
+  labels?: readonly string[],
+  hint?: { readonly pageIndex: number; readonly pageLabel?: string | null },
+): { pages: string[]; body: string; pageCount: number; labels: string[]; labelSummary: string } {
+  const pages = rawText.split("\f");
+  if (pages.length > 1 && !pages.at(-1)!.trim()) pages.pop();
+  if (!pages.some((p) => p.trim())) return { pages: [], body: "", pageCount: 0, labels: [], labelSummary: "" };
+  const resolvedLabels = inferPageLabels(pages.length, labels, hint);
+  const body = pages
+    .map((p, i) => `${pageMarker(i, resolvedLabels[i])}\n\n${p.trim() || "(no text on this page: a scan or a picture)"}`)
+    .join("\n\n");
+  return { pages, body, pageCount: pages.length, labels: resolvedLabels, labelSummary: formatLabelSummary(resolvedLabels) };
+}
+
+/** Legacy callers need only the page count and body. */
 export function markPages(text: string): { body: string; pages: number } {
-  const pages = text.split("\f");
-  if (pages.length > 1 && !pages.at(-1)!.trim()) pages.pop(); // a form feed after the last page, not another page
-  if (!pages.some((p) => p.trim())) return { body: "", pages: 0 };
-  return { body: pages.map((p, i) => `[p.${i + 1}]\n\n${p.trim() || "(no text on this page: a scan or a picture)"}`).join("\n\n"), pages: pages.length };
+  const { body, pageCount } = markPagesWithLabels(text);
+  return { body, pages: pageCount };
 }
 
 /** What a papers folder sheds: older copies of one attachment, files unused for `maxAge`, then the oldest beyond `maxBytes`. */
@@ -108,7 +164,7 @@ function facts(item: any, pages?: number): PaperFacts {
 }
 
 const firstPdf = (item: any) => (item.isRegularItem?.() ? item.getAttachments() : []).map((id: number) => Zotero.Items.get(id)).find((a: any) => a?.attachmentContentType === "application/pdf") ?? null;
-const pagesOf = (att: any): number | undefined => viewStats(Zotero.Reader._readers?.find((r: any) => r.itemID === att.id))?.pagesCount || undefined;
+const statsOf = (att: any) => viewStats(Zotero.Reader._readers?.find((r: any) => r.itemID === att.id));
 
 /** The regular items the chips are about (the open PDF's parent, attached or selected items), at most three. */
 function items(chips: ContextChip[]): any[] {
@@ -177,10 +233,10 @@ export function createPapers(o: { dataDir: string; defaultFolder(): string; chat
     // Zotero's own extractor (its PDF worker, off the main thread; 0.3 s for 39 pages), measured against `zotero-cli read`
     // (1.5-1.8 s: Python start-up, and a copy of zotero.sqlite while Zotero holds it): DESIGN.md has the numbers.
     const r = await Zotero.PDFWorker.getFullText(t.att.id, null, true);
-    const { body, pages } = markPages(String(r?.text ?? ""));
+    const { body, pageCount: pages, labelSummary } = markPagesWithLabels(String(r?.text ?? ""), undefined, statsOf(t.att) ?? undefined);
     if (!pages) return null;
     await IOUtils.makeDirectory(dir, { createAncestors: true, ignoreExisting: true });
-    const head = headLine({ title: t.item.getDisplayTitle?.() ?? "", itemKey: t.item.key, attKey: t.att.key, pages, source });
+    const head = headLine({ title: t.item.getDisplayTitle?.() ?? "", itemKey: t.item.key, attKey: t.att.key, pages, source, labelSummary });
     await IOUtils.writeUTF8(path, `${head}\n\n${body}\n`, { tmpPath: `${path}.tmp` });
     void prune(dir);
     return { path, pages };
@@ -208,7 +264,7 @@ export function createPapers(o: { dataDir: string; defaultFolder(): string; chat
         t = target(chips);
         meta = items(chips).map((it): ContextChip => ({
           id: `paper:${it.key}`, kind: "paper", label: msg("sent.metadata", { item: itemLabel(it) }), auto: true, pinned: false,
-          ref: { libraryID: it.libraryID, itemKey: it.key }, text: aboutText(facts(it, t && t.item === it ? pagesOf(t.att) : undefined)),
+          ref: { libraryID: it.libraryID, itemKey: it.key }, text: aboutText(facts(it, t && t.item === it ? statsOf(t.att)?.pagesCount || undefined : undefined)),
         }));
       } catch (e) { Zotero.debug(`zotero-chat: paper metadata: ${e}`); }
       const pending = t ? job(t) : null; // started before the session is up: it overlaps with that

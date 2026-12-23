@@ -260,6 +260,7 @@ export interface ReadingView {
   readonly canSend: boolean;
   readonly blockedReason?: string; // "Agent is working", "Offline — draft saved", "Thread archived in T3", …
   readonly runtimeMode: string | null; // read-only display
+  readonly configuredRuntimeMode?: string;
   readonly draft: Draft;
   readonly events: readonly ChatEvent[];
   readonly meta: ReadonlyMap<string, RowMeta>;

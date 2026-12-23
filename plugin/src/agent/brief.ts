@@ -50,7 +50,7 @@ export const TOOL_SHEET = [
   "- show it in the reader: `zotero-cli open KEY --page 7`, `zotero-cli open --annotation ANNKEY`",
   "- collections and tags: `zotero-cli get collections`, `zotero-cli get collection-items COLLKEY`, `zotero-cli collections manage --item-keys KEY --add-to COLLKEY`, `zotero-cli edit KEY --add-tags \"a,b\"`",
   "- add a paper: `zotero-cli add doi 10.1000/xyz -c \"Collection\"`",
-  "A full-text file has a line [p.N] where page N starts (the page numbers zotero-cli read and citations use): `grep -n -i \"phrase\" FILE` finds the page, `sed -n '/^\\[p\\.7\\]$/,/^\\[p\\.9\\]$/p' FILE` prints pages 7 and 8.",
+  "A full-text file marks the start of PDF page N with [p.N], optionally including the printed label as in [p.7 | label 343]. Use N for zotero-cli read and citations: `grep -n -i \"phrase\" FILE` finds the page, `sed -n '/^\\[p\\.7[] ]/,/^\\[p\\.9[] ]/p' FILE` prints pages 7 and 8.",
   "Run independent commands in the same step (several tool calls at once), not one after another.",
 ].join("\n");
 

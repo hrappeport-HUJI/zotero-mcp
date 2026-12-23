@@ -41,6 +41,15 @@ import { formatPageBadge, hasGenuinePdfRef, openLightbox, openReadOnlyModal } fr
 
 export type { MsgActions };
 
+/** Without T3: sent pictures saved by the host (ChipSummary.imageId), shown as lazy thumbnails in the bubble. */
+export interface ReadingFeedHooks {
+  loadSentImage(imageId: string): Promise<AttachmentImage | null>;
+  lightboxRoot?(): HTMLElement | null;
+}
+
+/** What a sent-picture thumbnail needs: T3's hooks, or the stock adapter over ReadingFeedHooks. */
+type ThumbHooks = Pick<T3FeedHooks, "loadAttachment" | "lightboxRoot" | "sync">;
+
 export interface T3FeedHooks {
   meta(id: string): RowMeta | undefined;
   request(requestId: string): RequestCard | undefined;
@@ -71,6 +80,7 @@ export interface T3FeedHooks {
     readonly slot?: number;
     readonly attachmentId?: string;
     readonly annotationKey?: string;
+    readonly imageId?: string;
   }): Promise<AttachmentImage | null>;
   lightboxRoot?(): HTMLElement | null;
   lensMode?(): { active: boolean; totalTurns: number; onViewFullThread: () => void } | null;
@@ -397,11 +407,13 @@ type AttachmentCacheEntry = {
   retryable?: boolean;
 };
 
-function chipRow(chips: ChipSummary[], actions: MsgActions): HTMLElement {
+/** `quotes`: a quote with no annotation behind it opens its page with the text to flash. */
+function chipRow(chips: ChipSummary[], actions: MsgActions, quotes = false): HTMLElement {
   return h("div.ubub__chips", null, chips.map((c) => {
     const isBareItem = c.kind === "item" && !c.ref.itemKey && !c.ref.attachmentKey;
     const disabled = c.kind === "image" || isBareItem;
-    return h("button.chip.chip--sm", { type: "button", title: c.text ? `${c.label}: ${c.text.slice(0, 300)}` : c.label, ...(disabled ? { disabled: true } : { onclick: () => actions.open(c.ref) }) },
+    const ref = quotes && c.kind === "selection" && !c.ref.annotationKey && c.text ? { ...c.ref, quote: c.text } : c.ref;
+    return h("button.chip.chip--sm", { type: "button", title: c.text ? `${c.label}: ${c.text.slice(0, 300)}` : c.label, ...(disabled ? { disabled: true } : { onclick: () => actions.open(ref) }) },
       h("span.chip__i", null, icon(CHIP_ICON[c.kind] ?? "item")), h("span.chip__t", null, c.label));
   }));
 }
@@ -411,14 +423,14 @@ function attachmentCacheKey(
   chip: ChipSummary,
   slot: number,
 ): string {
-  return JSON.stringify([meta?.messageId ?? "", slot, chip.attachmentId ?? "", chip.ref.annotationKey ?? ""]);
+  return JSON.stringify([meta?.messageId ?? "", slot, chip.attachmentId ?? "", chip.ref.annotationKey ?? "", chip.imageId ?? ""]);
 }
 
 function renderUserThumb(
   chip: ChipSummary,
   slot: number,
   meta: RowMeta | undefined,
-  t3: T3FeedHooks,
+  t3: ThumbHooks,
   actions: MsgActions,
   cache: Map<string, AttachmentCacheEntry>,
   fallbackRoot: () => HTMLElement | null,
@@ -476,6 +488,7 @@ function renderUserThumb(
       slot,
       ...(chip.attachmentId ? { attachmentId: chip.attachmentId } : {}),
       ...(chip.ref.annotationKey ? { annotationKey: chip.ref.annotationKey } : {}),
+      ...(chip.imageId ? { imageId: chip.imageId } : {}),
     };
     const promise = t3
       .loadAttachment(req)
@@ -630,9 +643,16 @@ function userView(
   t3: T3FeedHooks | null,
   cache: Map<string, AttachmentCacheEntry>,
   fallbackRoot: () => HTMLElement | null,
+  reading: ReadingFeedHooks | null = null,
 ): HTMLElement {
   if (!t3) {
-    const bubble = h("div.ubub", null, m.chips.length ? chipRow(m.chips, actions) : null, h("p.ubub__text", null, m.text));
+    // With reading hooks, pictures saved with the chat are thumbnails (lightbox, Go to source); everything else is a chip.
+    const pics = reading ? m.chips.filter((c) => c.imageId) : [];
+    const rest = m.chips.filter((c) => !pics.includes(c));
+    const hooks: ThumbHooks = { loadAttachment: (q) => reading!.loadSentImage(q.imageId ?? ""), lightboxRoot: () => reading?.lightboxRoot?.() ?? null };
+    const bubble = h("div.ubub", null,
+      pics.length ? h("div.ubub__thumbs", null, pics.map((c, i) => renderUserThumb(c, c.slot ?? i, undefined, hooks, actions, cache, fallbackRoot))) : null,
+      rest.length ? chipRow(rest, actions, !!reading) : null, h("p.ubub__text", null, m.text));
     return h("div.msg.msg--user", null, bubble);
   }
   const meta = t3.meta(m.id);
@@ -850,6 +870,7 @@ export class Feed {
   private lensFootTurns: number | null = null;
   private onLensFootClick: (() => void) | null = null;
   private t3: T3FeedHooks | null = null;
+  private reading: ReadingFeedHooks | null = null;
   private dividers = new Map<string, HTMLElement[]>();
   private dividerSigs = new Map<string, string>();
   private lastState: TranscriptState | null = null;
@@ -896,6 +917,11 @@ export class Feed {
   /** Optional T3 hooks for metadata, inline approvals/questions, dividers, and pending recovery. */
   setT3(hooks: T3FeedHooks | null): void {
     this.t3 = hooks;
+  }
+
+  /** Optional stock (non-T3) hooks: thumbnails of pictures sent in this chat. */
+  setReading(hooks: ReadingFeedHooks | null): void {
+    this.reading = hooks;
   }
 
   /** Optional slot at the top of the scrolling feed (e.g. "Load earlier messages"). */
@@ -1206,7 +1232,7 @@ export class Feed {
       };
     }
     const fallbackRoot = () => (this.el.closest(".zmc") as HTMLElement | null) ?? this.el;
-    return { msg: m, el: m.role === "user" ? userView(m, this.actions, this.t3, this.attachmentCache, fallbackRoot) : noticeView(m, this.actions) };
+    return { msg: m, el: m.role === "user" ? userView(m, this.actions, this.t3, this.attachmentCache, fallbackRoot, this.reading) : noticeView(m, this.actions) };
   }
 
   private reset(): void {

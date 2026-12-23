@@ -1,6 +1,6 @@
 // What the settings screen changes, as pure functions from the current settings to a patch for
 // `host.setSettings`. No DOM, so the save paths are unit-tested against the fake host.
-import type { BackendId, Catalog, ModeOption, PanelSettings, PromptEntry } from "../types.ts";
+import type { BackendId, Catalog, ModeOption, PanelSettings, PromptEntry, T3RuntimeMode, T3Settings } from "../types.ts";
 import { t } from "../i18n.ts";
 import type { Key } from "../i18n.ts";
 
@@ -13,10 +13,28 @@ const MODE_HELP: Record<string, Key> = {
 /** Backends with no subscription or API key of ours: they run on the providers set up in the agent itself. */
 export const ownProviders = (b: BackendId): boolean => b === "pi" || b === "opencode";
 
+/** What the pickers offer: the ACP agents, and T3 Code (never a BackendId: it is a whole other panel, saved in `settings.t3`). */
+export type ProviderId = BackendId | "t3";
+
+const T3_MODES: readonly T3RuntimeMode[] = ["approval-required", "auto-accept-edits", "auto", "full-access"];
+
+/** A complete binding (whether or not it is switched on). */
+export const isValidT3 = (t3?: T3Settings): boolean => !!t3?.environmentId && !!t3.projectId && !!t3.workspaceRoot && T3_MODES.includes(t3.runtimeMode);
+
+export const activeProvider = (s: PanelSettings): ProviderId => (s.t3?.enabled && isValidT3(s.t3) ? "t3" : s.backend);
+
+/** What an open T3 panel depends on: a change means closing the port and opening it again ("" without a complete binding). */
+export const t3BindingKey = (t3?: T3Settings): string =>
+  (t3 && isValidT3(t3) ? JSON.stringify([t3.environmentId, t3.projectId, t3.workspaceRoot, t3.runtimeMode, t3.notebookRoot ?? ""]) : "");
+
+/** Choose an ACP agent: T3 is switched off, and its project, mode and vault are kept for the way back. */
+export const chooseBackend = (s: PanelSettings, backend: BackendId): Partial<PanelSettings> =>
+  ({ backend, ...(s.t3 ? { t3: { ...s.t3, enabled: false } } : {}) });
+
 export const modeHelp = (m: ModeOption): string => (MODE_HELP[m.id] ? t(MODE_HELP[m.id]!) : m.description ?? "");
 
 export type PerBackend = "model" | "mode" | "effort";
-export type FlagKey = "followFocus" | "attachSelection" | "attachAreas" | "enterToSend" | "showThinking" | "expandTools" | "showUsage" | "openAtStart" | "scrollOnSend" | "translate";
+export type FlagKey = "followFocus" | "attachSelection" | "attachAreas" | "enterToSend" | "showThinking" | "expandTools" | "showUsage" | "openAtStart" | "scrollOnSend" | "chatPerPaper" | "translate";
 
 /** Model, mode, effort and the translator's model are saved per backend: ids from one backend mean nothing to another. */
 export const setPerBackend = (s: PanelSettings, key: PerBackend | "translateModel", backend: BackendId, id: string): Partial<PanelSettings> =>

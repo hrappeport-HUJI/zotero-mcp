@@ -1,88 +1,116 @@
 import type { Target } from "./contracts.ts";
-// IPC v1. The profile, project and workspace are build-time policy, never discovered from a paper.
-export type T3RuntimeMode = "approval-required" | "auto-accept-edits" | "auto" | "full-access";
-export interface T3BuildConfig {
-  home: string;
-  trialDir: string;
+import type { T3RuntimeMode, T3Settings, T3ProjectSummary } from "../types.ts";
+export type { T3RuntimeMode } from "../types.ts";
+
+export interface T3BridgeConfig {
+  profile: "main" | "trial";
   profileDir: string;
   dataDir: string;
+  storageDir: string;
+  pendingDir: string;
+  indexPath: string;
   port: number;
   projectId: string;
+  projectName?: string;
   environmentId: string;
   workspaceRoot: string;
-  nodePath: string;
+  home: string;
   t3Bin: string;
-  zoteroCliBin: string;
-  runtimeMode?: T3RuntimeMode;
+  runtimeMode: T3RuntimeMode;
+  sessionLabel: string;
 }
-declare const __T3_PROFILE__: "main" | "trial" | undefined;
-declare const __T3_CONFIG__: T3BuildConfig | undefined;
-export type T3Profile = "main" | "trial";
-export const T3_PROFILE: T3Profile =
-  typeof __T3_PROFILE__ !== "undefined"
-    ? __T3_PROFILE__
-    : typeof process !== "undefined" && process.env?.ZMC_T3_PROFILE === "trial"
-      ? "trial"
-      : "main";
-const DEMO_CONFIG: T3BuildConfig = {
-  home: "/tmp/zotero-t3-demo",
-  trialDir: "/tmp/zotero-t3-demo/Zotero Agent Trial",
-  profileDir: "/tmp/zotero-t3-demo/Zotero/Profiles/demo.default",
-  dataDir: "/tmp/zotero-t3-demo/ZoteroData",
-  port: 23119,
-  projectId: "00000000-0000-4000-8000-000000000001",
-  environmentId: "00000000-0000-4000-8000-000000000002",
-  workspaceRoot: "/tmp/zotero-t3-demo/Literature",
-  nodePath: "/tmp/zotero-t3-demo/bin/node",
-  t3Bin: "/tmp/zotero-t3-demo/.t3/bin/t3",
-  zoteroCliBin: "/tmp/zotero-t3-demo/.local/bin/zotero-cli",
-};
-const CFG: T3BuildConfig = typeof __T3_CONFIG__ !== "undefined" ? __T3_CONFIG__ : DEMO_CONFIG;
-export const HOME = CFG.home;
-export const TRIAL = CFG.trialDir;
-export const MAIN_PROFILE = CFG.profileDir;
-export const MAIN_DATA = CFG.dataDir;
-export const NODE_PATH = CFG.nodePath;
-export const T3_BIN = CFG.t3Bin;
-export const ZOTERO_CLI_BIN = CFG.zoteroCliBin;
-export const RUNTIME_MODE: T3RuntimeMode =
-  T3_PROFILE === "trial" ? "approval-required" : (CFG.runtimeMode ?? "approval-required");
-const TARGET =
-  T3_PROFILE === "trial"
-    ? {
-        profile: "trial" as const,
-        profileDir: TRIAL + "/profile",
-        dataDir: TRIAL + "/data",
-        port: 23217 as const,
-        sessionLabel: "zotero-agent-trial",
-      }
-    : {
-        profile: "main" as const,
-        profileDir: MAIN_PROFILE,
-        dataDir: MAIN_DATA,
-        port: CFG.port,
-        sessionLabel: "zotero-agent",
-      };
-export const DATA = TARGET.profileDir + "/zotero-chat";
-export const PIN = {
-  profile: TARGET.profile,
-  profileDir: TARGET.profileDir,
-  dataDir: TARGET.dataDir,
-  port: TARGET.port,
-  sessionLabel: TARGET.sessionLabel,
-  projectId: CFG.projectId,
-  environmentId: CFG.environmentId,
-  workspaceRoot: CFG.workspaceRoot,
-  pendingDir: DATA + "/t3-pending",
-} as const;
+export interface T3RuntimeConfig extends T3BridgeConfig {
+  nodePath: string;
+  zoteroCliBin: string;
+  cliWrapperPath: string;
+  notebook: T3NotebookConfig | null;
+}
 export interface T3NotebookConfig {
   root: string;
   vault: string;
   dirs: string[];
   reviewDir?: string;
 }
-declare const __T3_NOTEBOOK__: T3NotebookConfig | null | undefined;
-export const NOTEBOOK: T3NotebookConfig | null = typeof __T3_NOTEBOOK__ !== "undefined" ? __T3_NOTEBOOK__ : null;
+declare const __T3_PROFILE__: "main" | "trial" | undefined;
+declare const __T3_TRIAL_CONFIG__: T3RuntimeConfig | null | undefined;
+export const T3_TRIAL_LOCKED: boolean = typeof __T3_PROFILE__ !== "undefined"
+  ? __T3_PROFILE__ === "trial" : typeof process !== "undefined" && process.env?.ZMC_T3_PROFILE === "trial";
+export const TRIAL_BUILD_CONFIG = T3_TRIAL_LOCKED && typeof __T3_TRIAL_CONFIG__ !== "undefined" ? __T3_TRIAL_CONFIG__ : null;
+
+const unsafe = /[\x00-\x1f\x7f-\x9f\\]/;
+export function absolutePath(path: unknown): string {
+  check(typeof path === "string" && path.startsWith("/") && !unsafe.test(path) &&
+    path.slice(1).split("/").every(part => part && part !== "." && part !== ".."));
+  return path;
+}
+export function validateNotebookConfig(raw: unknown): T3NotebookConfig | null {
+  if (raw === null) return null;
+  const nb = raw as T3NotebookConfig;
+  check(object(nb) && typeof nb.vault === "string" && nb.vault.trim() && !unsafe.test(nb.vault) && !nb.vault.includes("/"));
+  absolutePath(nb.root);
+  check(Array.isArray(nb.dirs));
+  for (const dir of [...nb.dirs, nb.reviewDir === undefined ? "Review" : nb.reviewDir]) {
+    check(typeof dir === "string" && dir.split("/").every(part => part && !part.startsWith(".")) && !unsafe.test(dir));
+  }
+  return nb;
+}
+function mode(value: unknown): asserts value is T3RuntimeMode {
+  check(typeof value === "string" && ["approval-required", "auto-accept-edits", "auto", "full-access"].includes(value));
+}
+function validProjectName(name: unknown): name is string {
+  return typeof name === "string" && !!name.trim() && !/[\x00-\x1f\x7f-\x9f]/.test(name);
+}
+export function normalizedT3(s?: T3Settings): T3Settings | undefined {
+  try {
+    if (!s || typeof s.enabled !== "boolean") return;
+    uuid(s.projectId);
+    uuid(s.environmentId);
+    absolutePath(s.workspaceRoot);
+    mode(s.runtimeMode);
+    if (s.notebookRoot !== undefined && s.notebookRoot !== "") absolutePath(s.notebookRoot);
+    const { enabled, environmentId, projectId, workspaceRoot, runtimeMode, notebookRoot, projectName } = s;
+    return { enabled, environmentId, projectId, workspaceRoot, runtimeMode,
+      ...(validProjectName(projectName) && { projectName }), ...(notebookRoot && { notebookRoot }) };
+  } catch { return; }
+}
+function validPort(port: number) {
+  check(Number.isInteger(port) && port > 0 && port <= 65535);
+}
+export function runtimeOrigin(runtime: any): string {
+  validPort(runtime?.port);
+  check(runtime.host === "127.0.0.1" && runtime.origin === "http://127.0.0.1:" + runtime.port);
+  return runtime.origin;
+}
+export function validateEnvironment(env: any) {
+  if (env?.orchestrationProtocolVersion !== 2 || typeof env.serverVersion !== "string" || !/^0\.1\.\d+$/.test(env.serverVersion))
+    throw fault("unsupported", "T3 version not validated for Zotero Agent");
+  return { environmentId: uuid(env.environmentId), serverVersion: env.serverVersion as string };
+}
+export function projectSummary(p: any): T3ProjectSummary {
+  const name = p?.title ?? p?.name;
+  check(validProjectName(name));
+  return { id: uuid(p.id), name, workspaceRoot: absolutePath(p.workspaceRoot) };
+}
+// Construct an explicit allowlist so the CLI path and notebook never cross IPC.
+export function validateBridgeConfig(raw: unknown): T3BridgeConfig {
+  check(object(raw));
+  const c = raw as T3RuntimeConfig;
+  const { profile, port, runtimeMode, sessionLabel } = c;
+  check(profile === "main" || profile === "trial");
+  validPort(port);
+  mode(runtimeMode);
+  check(typeof sessionLabel === "string" && /^[a-zA-Z0-9_-]{1,80}$/.test(sessionLabel));
+  if (profile === "trial") check(port === 23217 && runtimeMode === "approval-required" && (c.notebook === undefined || c.notebook === null));
+  const storageDir = absolutePath(c.storageDir);
+  check(c.indexPath === storageDir + "/t3-papers.json" && c.pendingDir === storageDir + "/t3-pending");
+  return {
+    profile, port, runtimeMode, sessionLabel, storageDir, indexPath: c.indexPath, pendingDir: c.pendingDir,
+    profileDir: absolutePath(c.profileDir), dataDir: absolutePath(c.dataDir), home: absolutePath(c.home),
+    t3Bin: absolutePath(c.t3Bin), workspaceRoot: absolutePath(c.workspaceRoot),
+    projectId: uuid(c.projectId), environmentId: uuid(c.environmentId),
+    ...(validProjectName(c.projectName) && { projectName: c.projectName }),
+  };
+}
 export const MAX_LINE = 32 * 1024 * 1024;
 export const CONTEXT_RECORD_LIMIT = 60_000;
 export function contextFits(payload: object, encoder = new TextEncoder()) {

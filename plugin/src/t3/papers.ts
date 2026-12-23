@@ -1,7 +1,7 @@
 import type { ChipSummary } from "../types.ts";
 import type { Journal, SavedAnchor } from "./marks.ts";
 import type { AttachmentImage, Correction, Draft, PaperKey, Target, OmittedAttachment } from "./contracts.ts";
-import { DATA, PIN, check, fault, uuid, pngFile, type Attachment, type Args } from "./wire.ts";
+import { type T3RuntimeConfig, absolutePath, check, fault, uuid, pngFile, type Attachment, type Args } from "./wire.ts";
 
 export interface Files {
   hashText?(key: string): Promise<Uint8Array>;
@@ -69,10 +69,24 @@ export interface Paper {
   proposalHashes?: Record<string, string>;
 }
 type Index = { version: 1; profile: string; environmentId: string; projectId: string; papers: Record<PaperKey, Paper> };
-const { profile, environmentId, projectId } = PIN;
-const file = DATA + "/t3-papers.json";
-const corrupt = file + ".corrupt";
-export const imageDirectory = DATA + "/t3-cache";
+type Storage = Pick<T3RuntimeConfig, "profile" | "environmentId" | "projectId" | "storageDir" | "indexPath" | "pendingDir">;
+export async function resolveT3StorageDirs(io: Pick<Files, "read">, base: string, profile: Storage["profile"], environmentId: string, projectId: string): Promise<Storage> {
+  absolutePath(base);
+  let storageDir = base + "/t3-projects/" + uuid(environmentId) + "_" + uuid(projectId);
+  const file = base + "/t3-papers.json";
+  const legacy = await io.read(file);
+  let damaged = (await io.read(file + ".corrupt")) !== null;
+  if (!damaged && legacy !== null) {
+    let index;
+    try { index = JSON.parse(legacy); }
+    catch { damaged = true; }
+    if (index?.profile === profile && index.environmentId === environmentId && index.projectId === projectId) storageDir = base;
+  }
+  // An unreadable legacy index could own this binding. Never replace it with a fresh store.
+  if (damaged && (await io.read(storageDir + "/t3-papers.json")) === null)
+    throw fault("conflict", "Repair the legacy T3 index before opening a new project");
+  return { profile, environmentId, projectId, storageDir, indexPath: storageDir + "/t3-papers.json", pendingDir: storageDir + "/t3-pending" };
+}
 const imageMimes = ["image/png", "image/jpeg", "image/webp"] as const;
 export function imageMime(value: string): value is AttachmentImage["mime"] {
   return imageMimes.some((m) => value === m);
@@ -92,7 +106,7 @@ function recentContexts(sent: Paper["sent"]) {
   }
   return result;
 }
-function validate(index: Index) {
+function validate(index: Index, { profile, environmentId, projectId }: Storage) {
   check(index.profile === profile && index.environmentId === environmentId && index.projectId === projectId);
   check(index.papers && typeof index.papers === "object" && !Array.isArray(index.papers));
   const owners = new Set<string>();
@@ -144,12 +158,23 @@ export class Papers {
         a.ref.annotationKey === annotationKey,
     )?.id;
   }
-  async preload() {
-    await this.current();
+  hasIndex() { return !!this.loaded; }
+  async preloadDiscussions() {
+    const text = await this.io.read(this.config.indexPath);
+    if (!text) return;
+    const index = JSON.parse(text);
+    check(index?.version === 1);
+    validate(index, this.config);
+    this.loaded = index;
   }
   private queue: Promise<void> = Promise.resolve();
   private drafts = new Map<PaperKey, { draft: Draft; timer: ReturnType<typeof setTimeout> }>();
-  constructor(io: Files) {
+  readonly config: Storage;
+  private imageDirectory: string;
+  constructor(io: Files, config: Storage) {
+    this.config = config;
+    // Existing profile stores used t3-cache for image previews.
+    this.imageDirectory = config.storageDir + (config.storageDir.endsWith("/zotero-chat") ? "/t3-cache" : "/t3-images");
     this.io = io;
   }
 
@@ -163,7 +188,7 @@ export class Papers {
     // Version 1 originally stored a separate file per revision and slot.
     const hash = p.draftBlobs?.[slot];
     if (hash != null) check(typeof hash === "string" && /^[a-f0-9]{1,128}$/.test(hash));
-    return DATA + "/t3-drafts/" + key + "-" + (hash ?? p.draft.revision + "-" + slot) + ".png";
+    return this.config.storageDir + "/t3-drafts/" + key + "-" + (hash ?? p.draft.revision + "-" + slot) + ".png";
   }
   private async blobId(data: string) {
     // The Zotero host supplies SHA-256 via its main window. Use hex on case-insensitive filesystems.
@@ -179,7 +204,7 @@ export class Papers {
       ? await this.io.hashText(key)
       : new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key)));
     const hash = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-    return imageDirectory + "/" + hash + "." + mime.slice(6);
+    return this.imageDirectory + "/" + hash + "." + mime.slice(6);
   }
   private remember(key: string, image: AttachmentImage) {
     this.previews.delete(key);
@@ -201,8 +226,8 @@ export class Papers {
     this.remember(key, image);
     const work = this.imageQueue.then(async () => {
       await this.io.writePNG?.(await this.imagePath(key, image.mime), image.data);
-      const entries = (await this.io.listImages?.(imageDirectory) ?? []).filter(({ path }) =>
-        path.startsWith(imageDirectory + "/") && /^[a-f0-9]{64}\.(png|jpeg|webp)$/.test(path.slice(imageDirectory.length + 1)));
+      const entries = (await this.io.listImages?.(this.imageDirectory) ?? []).filter(({ path }) =>
+        path.startsWith(this.imageDirectory + "/") && /^[a-f0-9]{64}\.(png|jpeg|webp)$/.test(path.slice(this.imageDirectory.length + 1)));
       let bytes = entries.reduce((total, entry) => total + entry.size, 0);
       for (const [i, { path, size }] of entries.entries()) {
         if (entries.length - i <= 100 && bytes <= 50 * 1024 * 1024) break;
@@ -215,15 +240,17 @@ export class Papers {
   }
   async stage(name: string, data: string) {
     if (!this.io.writePNG || !this.io.remove) throw fault("unsupported", "Image storage unavailable");
-    await this.io.writePNG(PIN.pendingDir + "/" + pngFile(name), data);
+    await this.io.writePNG(this.config.pendingDir + "/" + pngFile(name), data);
   }
   readImage(name: string) {
-    return this.io.readPNG?.(PIN.pendingDir + "/" + pngFile(name));
+    return this.io.readPNG?.(this.config.pendingDir + "/" + pngFile(name));
   }
   async erase(names: string[]) {
-    for (const name of names) await this.io.remove?.(PIN.pendingDir + "/" + pngFile(name));
+    for (const name of names) await this.io.remove?.(this.config.pendingDir + "/" + pngFile(name));
   }
   private async load(): Promise<Index> {
+    const { indexPath: file, profile, environmentId, projectId } = this.config;
+    const corrupt = file + ".corrupt";
     const text = await this.io.read(file);
     if (text === null) {
       if ((await this.io.read(corrupt)) !== null) throw fault("conflict", "Repair the quarantined T3 index first");
@@ -236,7 +263,7 @@ export class Papers {
       check(index.version === 1);
       if (index.profile && (index.profile !== profile || index.environmentId !== environmentId || index.projectId !== projectId))
         throw fault("conflict", "Check the T3 index profile and project");
-      validate(index);
+      validate(index, this.config);
     } catch (e: any) {
       if (e?.code === "unsupported" || e?.code === "conflict") throw e;
       await this.io.quarantine(file, corrupt);
@@ -249,7 +276,7 @@ export class Papers {
         p.anchors = await Promise.all(
           p.anchors.map(async (a) => {
             if (!a.imageHash) return a;
-            const data = await this.io.readPNG?.(DATA + "/t3-anchors/" + a.imageHash + ".png");
+            const data = await this.io.readPNG?.(this.config.storageDir + "/t3-anchors/" + a.imageHash + ".png");
             return data && (await this.blobId(data)) === a.imageHash ? { ...a, image: { mime: "image/png" as const, data } } : a;
           }),
         );
@@ -283,13 +310,13 @@ export class Papers {
           }
           if (!this.io.writePNG) throw fault("unsupported", "Image storage unavailable");
           const imageHash = await this.blobId(a.image.data);
-          await this.io.writePNG(DATA + "/t3-anchors/" + imageHash + ".png", a.image.data);
+          await this.io.writePNG(this.config.storageDir + "/t3-anchors/" + imageHash + ".png", a.image.data);
           saved.push({ ...a, imageHash });
         }
         next.anchors = saved;
       }
       const updated = { ...index, papers: { ...index.papers, [key]: next } };
-      validate(updated);
+      validate(updated, this.config);
       const obsolete = new Set<string>();
       if (old.draft !== next.draft) {
         const known = new Map<string, string>();
@@ -318,7 +345,7 @@ export class Papers {
         if (!draftBlobs.length) delete next.draftBlobs;
       }
       await this.io.atomic(
-        file,
+        this.config.indexPath,
         JSON.stringify(updated, (k, v) =>
           k === "anchors" && Array.isArray(v)
             ? v.map((a) => ({ ...a, image: undefined }))

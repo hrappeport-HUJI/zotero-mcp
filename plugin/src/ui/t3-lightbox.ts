@@ -81,8 +81,43 @@ export interface ModalHandle {
   close(): void;
 }
 
+/** Every open modal, whoever opened it, with the panel element it lies in: each holds a capturing keydown listener on its document. */
+const openModals = new Set<{ host: HTMLElement; shut(): void }>();
+
+/** Close all modals in `app`, for a panel that goes away or is drawn again. Focus is left alone: what they would return it to is going too. */
+export function closeModals(app: HTMLElement): void {
+  for (const m of [...openModals]) if (m.host === app || app.contains(m.host)) m.shut();
+}
+
+export function trackOverlay(host: HTMLElement, shut: () => void): () => void {
+  const entry = { host, shut };
+  openModals.add(entry);
+  return () => { openModals.delete(entry); };
+}
+
+/** Keep Tab and Shift+Tab inside an open modal: from the last control to the first, and back. True when it moved focus. */
+export function trapTab(modal: HTMLElement, e: KeyboardEvent): boolean {
+  if (e.key !== "Tab") return false;
+  const all = Array.from(modal.querySelectorAll("button, a[href], input, select, textarea, [tabindex]")) as HTMLElement[];
+  const shown = (el: HTMLElement) => {
+    for (let n: Node | null = el; n && n !== modal; n = n.parentNode) if ((n as HTMLElement).hidden) return false;
+    return true;
+  };
+  const list = all.filter((el) => !(el as HTMLButtonElement).disabled && el.getAttribute("tabindex") !== "-1" && shown(el));
+  e.preventDefault();
+  e.stopPropagation();
+  if (!list.length) return true;
+  const root = (modal.getRootNode?.() ?? null) as (Document | ShadowRoot | null);
+  const active = (root && "activeElement" in root ? root.activeElement : null) ?? (modal.ownerDocument ?? env.doc).activeElement;
+  const i = list.indexOf(active as HTMLElement);
+  const next = e.shiftKey ? (i <= 0 ? list[list.length - 1] : list[i - 1]) : (i < 0 || i >= list.length - 1 ? list[0] : list[i + 1]);
+  next?.focus?.();
+  return true;
+}
+
 export function openLightbox(opts: LightboxOptions): ModalHandle {
   const host = resolveContainer(opts.root);
+  const doc = host.ownerDocument ?? env.doc; // the window it opens in, whichever window was mounted last
   const pg = formatPageBadge(opts.ref, opts.pageLabel);
   const canGoSource = !!opts.onOpen && !!opts.ref && hasGenuinePdfRef(opts.ref);
   let zoomFull = false;
@@ -104,17 +139,22 @@ export function openLightbox(opts: LightboxOptions): ModalHandle {
   const unbindDocDrag = () => {
     if (!docDragBound) return;
     docDragBound = false;
-    env.doc.removeEventListener("pointermove", onDocMove as EventListener);
-    env.doc.removeEventListener("pointerup", onDocEnd as EventListener);
-    env.doc.removeEventListener("pointercancel", onDocCancel as EventListener);
+    doc.removeEventListener("pointermove", onDocMove as EventListener);
+    doc.removeEventListener("pointerup", onDocEnd as EventListener);
+    doc.removeEventListener("pointercancel", onDocCancel as EventListener);
   };
 
-  const close = () => {
+  const entry = { host, shut: () => {
     if (closed) return;
     closed = true;
+    openModals.delete(entry);
     unbindDocDrag();
-    env.doc.removeEventListener("keydown", onKeydown as EventListener, true);
+    doc.removeEventListener("keydown", onKeydown as EventListener, true);
     box.remove();
+  } };
+  const close = () => {
+    if (closed) return;
+    entry.shut();
     opts.returnFocusTo?.focus?.();
   };
 
@@ -211,9 +251,9 @@ export function openLightbox(opts: LightboxOptions): ModalHandle {
     }
     if (!docDragBound) {
       docDragBound = true;
-      env.doc.addEventListener("pointermove", onDocMove as EventListener);
-      env.doc.addEventListener("pointerup", onDocEnd as EventListener);
-      env.doc.addEventListener("pointercancel", onDocCancel as EventListener);
+      doc.addEventListener("pointermove", onDocMove as EventListener);
+      doc.addEventListener("pointerup", onDocEnd as EventListener);
+      doc.addEventListener("pointercancel", onDocCancel as EventListener);
     }
     pendingRect = [dragStart.x, dragStart.y, 0, 0];
     paintCropBox();
@@ -396,6 +436,7 @@ export function openLightbox(opts: LightboxOptions): ModalHandle {
   const onKeydown = (e: KeyboardEvent) => {
     if (closed || e.defaultPrevented) return;
     if (e.isComposing || e.keyCode === 229) return;
+    if (trapTab(box, e)) return;
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
@@ -427,7 +468,8 @@ export function openLightbox(opts: LightboxOptions): ModalHandle {
     dialog,
   );
   box.addEventListener("keydown", onKeydown as EventListener);
-  env.doc.addEventListener("keydown", onKeydown as EventListener, true);
+  doc.addEventListener("keydown", onKeydown as EventListener, true);
+  openModals.add(entry);
 
   host.appendChild(box);
   if (cropping) {
@@ -452,14 +494,20 @@ export interface ReadOnlyModalOptions {
 
 export function openReadOnlyModal(opts: ReadOnlyModalOptions): ModalHandle & { setContent(next: { text?: string; loading?: boolean; error?: string }): void } {
   const host = resolveContainer(opts.root);
+  const doc = host.ownerDocument ?? env.doc;
   let currentText = opts.text;
   let closed = false;
 
-  const close = () => {
+  const entry = { host, shut: () => {
     if (closed) return;
     closed = true;
-    env.doc.removeEventListener("keydown", onKeydown as EventListener, true);
+    openModals.delete(entry);
+    doc.removeEventListener("keydown", onKeydown as EventListener, true);
     overlay.remove();
+  } };
+  const close = () => {
+    if (closed) return;
+    entry.shut();
     opts.returnFocusTo?.focus?.();
   };
 
@@ -514,6 +562,7 @@ export function openReadOnlyModal(opts: ReadOnlyModalOptions): ModalHandle & { s
   const onKeydown = (e: KeyboardEvent) => {
     if (closed || e.defaultPrevented) return;
     if (e.isComposing || e.keyCode === 229) return;
+    if (trapTab(overlay, e)) return;
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
@@ -534,7 +583,8 @@ export function openReadOnlyModal(opts: ReadOnlyModalOptions): ModalHandle & { s
     card,
   );
   overlay.addEventListener("keydown", onKeydown as EventListener);
-  env.doc.addEventListener("keydown", onKeydown as EventListener, true);
+  doc.addEventListener("keydown", onKeydown as EventListener, true);
+  openModals.add(entry);
 
   host.appendChild(overlay);
   shutBtn.focus?.();

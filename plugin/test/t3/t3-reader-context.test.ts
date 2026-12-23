@@ -1,9 +1,10 @@
+import { PIN, DATA } from "./fixtures.ts";
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import type { ContextChip } from "../../src/types.ts";
 import type { Papers } from "../../src/t3/papers.ts";
-import { DATA, PIN } from "../../src/t3/wire.ts";
+
 import { ContextTracker } from "../../src/zotero/context.ts";
 import { dropChips } from "../../src/zotero/drop.ts";
 import { captionMenu, createT3Host, discussionMenu, waitForTrialClose } from "../../src/zotero/t3-host.ts";
@@ -79,7 +80,7 @@ function fixture(t: TestContext) {
   function show(owner: unknown) {
     shown.push(owner);
     if (host) return;
-    host = createT3Host(DATA, { spawn: assert.fail, run: assert.fail, baseEnv: assert.fail });
+    host = createT3Host(PIN, DATA, { spawn: assert.fail, run: assert.fail, baseEnv: assert.fail });
     host!.port.onAttachFigure!((event) => attached.push(event));
   }
   t.after(async () => {

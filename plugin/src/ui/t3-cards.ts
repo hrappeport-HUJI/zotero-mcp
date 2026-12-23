@@ -4,6 +4,7 @@
 import type { ZoteroRef } from "../types.ts";
 import type { Anchor, Answer, Attribution, Decision, OmittedAttachment, ProviderChoice, RequestCard, RowMeta } from "../t3/contracts.ts";
 import { env, h, icon, setKids } from "./dom.ts";
+import { trackOverlay } from "./t3-lightbox.ts";
 import { safeSwatchColor } from "./margin-lens.ts";
 import { driverDotClass, driverShortLabel, shortEffort } from "./t3-picker.ts";
 
@@ -234,9 +235,11 @@ export function renderHandoffDivider(
       ? opts.fallbackLabel
       : `Switched to ${toLabel}`;
 
+  const doc = env.doc;
   const popover = h("div.handoff-pop", { role: "dialog", "aria-label": "Omitted attachments", hidden: true });
   let popOpen = false;
   let outsideListener: ((e: Event) => void) | null = null;
+  let untrackPop: (() => void) | null = null;
 
   const closePop = (restore?: HTMLElement | null) => {
     if (!popOpen) return;
@@ -244,9 +247,11 @@ export function renderHandoffDivider(
     popover.hidden = true;
     reattachBtn?.setAttribute("aria-expanded", "false");
     if (outsideListener) {
-      env.doc.removeEventListener("pointerdown", outsideListener, true);
+      doc.removeEventListener("pointerdown", outsideListener, true);
       outsideListener = null;
     }
+    untrackPop?.();
+    untrackPop = null;
     restore?.focus?.();
   };
 
@@ -352,9 +357,10 @@ export function renderHandoffDivider(
       reattachBtn?.setAttribute("aria-expanded", "true");
       paintPop();
       outsideListener = (e: Event) => {
-        if (!e.composedPath().includes(wrap)) closePop(null);
+        if (!wrap.isConnected || !e.composedPath().includes(wrap)) closePop(null);
       };
-      env.doc.addEventListener("pointerdown", outsideListener, true);
+      doc.addEventListener("pointerdown", outsideListener, true);
+      untrackPop = trackOverlay(wrap, () => closePop(null));
       (popover.querySelector("button:not(:disabled)") as HTMLElement | null)?.focus?.();
     } else if (meta.handoffId && onReopenOmitted) {
       onReopenOmitted(meta.handoffId);

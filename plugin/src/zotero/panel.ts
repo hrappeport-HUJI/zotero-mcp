@@ -1,5 +1,7 @@
-// The heavy half, loaded the first time the panel opens (panel.js): host, agent runtime and UI.
+// The heavy half, loaded on idle or first use (panel.js): host, agent runtime and UI.
 // plugin.js, which Zotero loads at startup, only owns the container, the button and the shortcuts.
+import { createSentImages } from "./reading.ts";
+export { registerReading, waitForReadingClose } from "./reading.ts";
 export { waitForTrialClose, registerDiscussions } from "./t3-host.ts";
 import type { BackendId, Catalog, PanelHost } from "../types.ts";
 import { createRuntime } from "../agent/index.ts";
@@ -38,10 +40,12 @@ export function createPanel(opts: { id: string; version: string; win: any; dataD
  * panel has already read it (`known`); otherwise the Agent card offers a button.
  */
 export function createSettingsPane(opts: { version: string; win: any; dataDir: string; root: HTMLElement; known(b: BackendId): Catalog | undefined }): { dispose(): void } {
-  const sh = createSettingsHost(opts);
-  const own = createRuntime({ spawner: createGeckoSpawner(), bridgeDir: PathUtils.join(opts.dataDir, "bridges"), customAgent: () => sh.host.getSettings().customAgent });
+  const spawner = createGeckoSpawner();
+  const sh = createSettingsHost(opts, spawner);
+  const own = createRuntime({ spawner, bridgeDir: PathUtils.join(opts.dataDir, "bridges"), customAgent: () => sh.host.getSettings().customAgent });
   const runtime = { detect: () => own.detect(), catalog: (b: BackendId) => { const k = opts.known(b); return k ? Promise.resolve(k) : own.catalog(b); } };
-  const ui = mountSettings(opts.root.shadowRoot ?? opts.root.attachShadow({ mode: "open" }), { ...sh.host, runtime }, (b) => !!opts.known(b));
+  const clearHistory = async () => { await sh.host.clearHistory(); await createSentImages(opts.dataDir).clearAllSentImages(); };
+  const ui = mountSettings(opts.root.shadowRoot ?? opts.root.attachShadow({ mode: "open" }), { ...sh.host, runtime, clearHistory }, (b) => !!opts.known(b));
   return { dispose() { ui.dispose(); sh.dispose(); } };
 }
 

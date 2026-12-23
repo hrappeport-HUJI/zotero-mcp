@@ -1,3 +1,4 @@
+import { normalizedT3 } from "../t3/wire.ts";
 import type { BackendId, PanelSettings, PromptEntry } from "../types.ts";
 import { DEFAULT_APPEARANCE, readAppearance } from "../ui/appearance.ts";
 import { LANGUAGES, languageForLocale } from "../ui/settings-model.ts";
@@ -25,6 +26,7 @@ export const DEFAULT_SETTINGS: PanelSettings = {
   followFocus: true,
   attachSelection: true,
   attachAreas: true,
+  autoAttach: false,
   t3AutoAttach: false,
   enterToSend: true,
   showThinking: true,
@@ -33,6 +35,7 @@ export const DEFAULT_SETTINGS: PanelSettings = {
   openAtStart: false,
   welcomed: false,
   scrollOnSend: true,
+  chatPerPaper: true,
   titleSource: "agent",
   chatFolder: "",
   translate: true,
@@ -49,14 +52,17 @@ export const DEFAULT_SETTINGS: PanelSettings = {
  */
 export function withDefaults(saved: Partial<PanelSettings>, locale?: string): PanelSettings {
   const d = DEFAULT_SETTINGS;
+  const autoAttach = typeof saved.autoAttach === "boolean" ? saved.autoAttach
+    : typeof saved.t3AutoAttach === "boolean" ? saved.t3AutoAttach : d.autoAttach;
   return {
-    ...d, ...saved,
+    ...d, ...saved, t3: normalizedT3(saved.t3),
     model: { ...d.model, ...saved.model }, mode: { ...d.mode, ...saved.mode },
     effort: { ...d.effort, ...saved.effort }, auth: { ...d.auth, ...saved.auth },
     skills: saved.skills && typeof saved.skills === "object" ? saved.skills : {},
     translate: typeof saved.translate === "boolean" ? saved.translate : d.translate,
-    t3AutoAttach: typeof saved.t3AutoAttach === "boolean" ? saved.t3AutoAttach : d.t3AutoAttach,
+    autoAttach, t3AutoAttach: autoAttach,
     scrollOnSend: typeof saved.scrollOnSend === "boolean" ? saved.scrollOnSend : d.scrollOnSend,
+    chatPerPaper: typeof saved.chatPerPaper === "boolean" ? saved.chatPerPaper : d.chatPerPaper,
     titleSource: saved.titleSource === "paper" || saved.titleSource === "question" ? saved.titleSource : d.titleSource,
     translateTo: LANGUAGES.some((l) => l.id === saved.translateTo) ? saved.translateTo! : languageForLocale(locale),
     translateModel: { ...d.translateModel, ...saved.translateModel },

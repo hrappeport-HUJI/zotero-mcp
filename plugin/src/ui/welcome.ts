@@ -4,7 +4,10 @@ import type { BackendId, BackendStatus, DoctorCheck, PanelHost } from "../types.
 import { env, h, icon, setKids, svg } from "./dom.ts";
 import { PRIORITY } from "./health.ts";
 import type { Health } from "./health.ts";
-import { BACKENDS, BACKEND_LABEL, fixButton, mark, problem } from "./views.ts";
+import { activeProvider, chooseBackend } from "./settings-model.ts";
+import type { ProviderId } from "./settings-model.ts";
+import { t3Choice } from "./settings-t3.ts";
+import { BACKENDS, BACKEND_LABEL, fixButton, mark, problem, providerLabel, providers } from "./views.ts";
 import { t } from "../i18n.ts";
 import type { Key } from "../i18n.ts";
 
@@ -36,21 +39,37 @@ export function welcomeView(host: PanelHost, health: Health, o: Handlers): { el:
   const gap = env.win.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? 0 : 240;
   let lastReady = false;
 
-  const pick = async (id: BackendId) => {
-    if (host.getSettings().backend === id) return;
-    await host.setSettings({ backend: id });
+  const t3 = t3Choice(host, { rerender: () => render(), saved: () => { o.changed(); render(); } });
+
+  const pick = async (id: ProviderId) => {
+    if (id === "t3") { t3.pick(); return; }
+    const settingUp = t3.shown() === "t3";
+    t3.drop();
+    const s = host.getSettings();
+    if (activeProvider(s) === id) { if (settingUp) render(); return; }
+    await host.setSettings(chooseBackend(s, id));
     o.changed();
     o.recheck();
   };
 
   const paintCards = () => {
-    const chosen = host.getSettings().backend;
+    const chosen = t3.shown();
     const statuses = health.statuses;
     if (!statuses) { setKids(cards, BACKENDS.map(() => h("div.sk.sk--card"))); setKids(hint, null); return; }
     const status = (id: BackendId): BackendStatus | undefined => statuses.find((s) => s.id === id);
-    setKids(cards, BACKENDS.map((id) => {
-      const s = status(id);
+    // The setup card's controls are drawn again with everything else: a keyboard user stays on the one they were on.
+    const root = cards.getRootNode?.() as ShadowRoot | undefined;
+    const fid = (root?.activeElement as HTMLElement | null | undefined)?.dataset?.fid;
+    setKids(cards, providers(t3.visible).map((id) => {
       const on = id === chosen;
+      if (id === "t3") {
+        return [h(`button.wcard${on ? ".wcard--on" : ""}`, { type: "button", role: "radio", "aria-checked": String(on), dataset: { fid: "t3:card" }, onclick: () => void pick("t3") },
+          h("span.wcard__dot", { "aria-hidden": "true" }),
+          h("span.wcard__tx", null, h("span.wcard__t", null, providerLabel("t3")), h("span.wcard__d", null, "Threads for each paper in the T3 Code app")),
+          h(`span.wcard__st${t3.ready ? ".wcard__st--ok" : ""}`, { title: t3.statusText() }, h("span.wcard__led"), h("span.wcard__stl", null, t3.statusText()))),
+        on ? t3.card() : null];
+      }
+      const s = status(id);
       return h(`button.wcard${on ? ".wcard--on" : ""}`, { type: "button", role: "radio", "aria-checked": String(on), onclick: () => void pick(id) },
         h("span.wcard__dot", { "aria-hidden": "true" }),
         h("span.wcard__tx", null, h("span.wcard__t", null, BACKEND_LABEL[id]), h("span.wcard__d", null, t(ABOUT[id].sub))),
@@ -58,8 +77,9 @@ export function welcomeView(host: PanelHost, health: Health, o: Handlers): { el:
           h("span.wcard__led"),
           h("span.wcard__stl", null, s?.available ? s.account || t("welcome.ready") : s?.reason ?? t("welcome.notSetUp"))));
     }));
-    const cur = status(chosen);
-    setKids(hint, cur && !cur.available ? t("welcome.thenRecheck", { signIn: t(ABOUT[chosen].signIn) }) : null);
+    if (fid?.startsWith("t3:") || fid?.startsWith("select:")) (cards.querySelector(`[data-fid="${CSS.escape(fid)}"]`) as HTMLElement | null)?.focus({ preventScroll: true });
+    const cur = chosen === "t3" ? undefined : status(chosen);
+    setKids(hint, chosen !== "t3" && cur && !cur.available ? t("welcome.thenRecheck", { signIn: t(ABOUT[chosen].signIn) }) : null);
   };
 
   const rowFor = (c: DoctorCheck, pending: boolean): HTMLElement => {
@@ -120,21 +140,36 @@ export function welcomeView(host: PanelHost, health: Health, o: Handlers): { el:
     lastReady = ready;
   };
 
+  /** With T3 Code chosen, its own card is the setup: the ACP agent's checks say nothing about it. */
+  const paintT3Foot = () => {
+    const on = activeProvider(host.getSettings()) === "t3";
+    setKids(foot,
+      on ? h("p.wready", { role: "status" }, h("span.wready__i", null, tick()), t("welcome.allSet", { who: providerLabel("t3") })) : null,
+      h("div.wfoot__acts", null,
+        h(`button.btn.${on ? "btn--solid" : "btn--quiet"}`, { type: "button", disabled: on ? null : true, onclick: o.done }, t("welcome.start")),
+        h("button.lnk", { type: "button", onclick: o.openSettings }, t("settings.title"))),
+      on ? null : h("button.lnk.wfoot__skip", { type: "button", onclick: o.done }, t("welcome.skip")));
+    hero.classList.toggle("mark--busy", false);
+    lastReady = false;
+  };
+
   const render = () => {
     paintCards();
-    paintFoot(paintRows());
+    const onT3 = t3.shown() === "t3";
+    checks.hidden = onT3;
+    if (onT3) paintT3Foot(); else paintFoot(paintRows());
   };
 
   const step = (n: number, title: string, ...tail: HTMLElement[]) =>
     h("div.wel__head", null, h("span.wel__n", null, String(n)), h("h3.wel__h", null, title), ...tail);
 
+  const checks = h("section.wel__sec", { "aria-label": t("welcome.step2") }, step(2, t("welcome.step2"), count), h("div.wbar", { "aria-hidden": "true" }, fill), rows);
   const el = h("div.wel", null, h("div.wel__in", null,
     h("div.wel__hero", null, hero,
       h("h2", null, t("welcome.title")),
       h("p.wel__lead", null, t("welcome.lead"))),
     h("section.wel__sec", { "aria-label": t("welcome.step1") }, step(1, t("welcome.step1")), cards, hint),
-    h("section.wel__sec", { "aria-label": t("welcome.step2") }, step(2, t("welcome.step2"), count), h("div.wbar", { "aria-hidden": "true" }, fill), rows),
-    foot));
+    checks, foot));
   render();
   return { el, render };
 }

@@ -2,7 +2,7 @@
 // and the rule that the first message never waits more than WAIT_MS for the file.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { WAIT_MS, aboutText, evictions, fileName, fullTextLine, headLine, markPages, parseHead, within } from "../../src/zotero/paper.ts";
+import { WAIT_MS, aboutText, createPapers, evictions, fileName, fullTextLine, headLine, markPages, markPagesWithLabels, parseHead, within } from "../../src/zotero/paper.ts";
 
 const FACTS = {
   itemKey: "ITEM1234", creators: ["Brantly Callaway", "Pedro H. C. Sant'Anna"], year: "2021", venue: ["Journal of Econometrics"],
@@ -48,6 +48,16 @@ describe("the full-text file", () => {
     assert.equal(parseHead(""), null);
   });
 
+  it("preserves PDF numbering in labeled files and accepts both cache header formats", () => {
+    const marked = markPagesWithLabels("one\ftwo\f", undefined, { pageIndex: 1, pageLabel: "343" });
+    assert.equal(marked.body, "[p.1 | label 342]\n\none\n\n[p.2 | label 343]\n\ntwo");
+    const options = { title: "Paper", itemKey: "ITEM1234", attKey: "ATT12345", pages: 2, source: "123 bytes" };
+    const header = headLine({ ...options, labelSummary: marked.labelSummary });
+    assert.ok(header.includes("2 pages (labels 342–343 ↔ p.1–2)"));
+    assert.deepEqual(parseHead(header), parseHead(headLine(options)));
+    assert.deepEqual(parseHead(header), { pages: 2, source: "123 bytes" });
+  });
+
   it("marks each page of Zotero's text (pages end with a form feed) with [p.N], 1-based", () => {
     assert.deepEqual(markPages("Title\nIntro.\fSecond page.\n\f\fThe end.\f"), {
       body: "[p.1]\n\nTitle\nIntro.\n\n[p.2]\n\nSecond page.\n\n[p.3]\n\n(no text on this page: a scan or a picture)\n\n[p.4]\n\nThe end.", pages: 4,
@@ -57,7 +67,7 @@ describe("the full-text file", () => {
   });
 
   it("the agent is told where it is, once, in one line", () => {
-    assert.equal(fullTextLine("/x/papers/ATT12345-fel-2026.txt", 39), "Full text is at /x/papers/ATT12345-fel-2026.txt (39 pages, page markers like [p.7]); read it with grep/sed or zotero-cli read for specific pages.");
+    assert.equal(fullTextLine("/x/papers/ATT12345-fel-2026.txt", 39), "Full text is at /x/papers/ATT12345-fel-2026.txt (39 pages, page markers like [p.7] or [p.7 | label 343]); read it with grep/sed or zotero-cli read for specific pages.");
     assert.match(fullTextLine("/f", 1), /\(1 page,/);
   });
 });
@@ -84,4 +94,35 @@ describe("within: the first message never waits long for the file", () => {
     const waited = Date.now() - t0;
     assert.ok(WAIT_MS === 1500 && waited >= 1490 && waited < 1700, `waited ${waited} ms`);
   });
+});
+
+it("stock extraction uses only the matching open reader's printed label hint", async (t) => {
+  const att = {
+    id: 5, key: "ATT12345", libraryID: 1, attachmentContentType: "application/pdf",
+    getFilePathAsync: async () => "paper.pdf", getField: () => "", getDisplayTitle: () => "Paper",
+  };
+  const reader = (itemID: number, pageLabel: string) => ({
+    itemID, _internalReader: { _state: { primaryViewStats: { pageIndex: 1, pageLabel } } },
+  });
+  let written = "";
+  Object.assign(globalThis, {
+    PathUtils: { join: (...paths: string[]) => paths.join("/") },
+    IOUtils: {
+      stat: async () => ({ size: 42, lastModified: 99 }), read: async () => new Uint8Array(),
+      makeDirectory: async () => {}, getChildren: async () => [],
+      writeUTF8: async (_path: string, text: string) => { written = text; },
+    },
+    Zotero: {
+      Items: { getByLibraryAndKey: () => att }, Reader: { _readers: [reader(4, "ii"), reader(5, "343")] },
+      PDFWorker: { getFullText: async () => ({ text: "one\ftwo\f" }) }, debug: assert.fail,
+    },
+  });
+  t.after(() => { for (const key of ["Zotero", "PathUtils", "IOUtils"]) Reflect.deleteProperty(globalThis, key); });
+  const papers = createPapers({ dataDir: "/profile", defaultFolder: () => "/default", chatFolder: () => "/chat" });
+  const chips = await papers.context([{
+    id: "reader", kind: "reader", label: "Paper", auto: true, pinned: false, ref: { libraryID: 1, attachmentKey: att.key },
+  }], Promise.resolve());
+  assert.equal(chips[0]?.id, "fulltext:ATT12345");
+  assert.match(written, /labels 342–343/);
+  assert.ok(written.endsWith("[p.1 | label 342]\n\none\n\n[p.2 | label 343]\n\ntwo\n"));
 });

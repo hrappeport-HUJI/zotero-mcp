@@ -37,11 +37,19 @@ export function describeContext(chips: ContextChip[]): { text: string; images: {
       case "selection":
         focus.push(`- selected text${page(c.ref) ? ` (${page(c.ref)})` : ""}: ${quote(c.text ?? "")}`);
         break;
-      case "area":
-        // an area annotation, or the whole page ("This page" in the + popup, no annotation)
-        focus.push(`${c.ref.annotationKey ? `- selected area${page(c.ref) ? ` on ${page(c.ref)}` : ""} (annotation ${c.ref.annotationKey})` : `- the whole page ${page(c.ref)}`}${c.image ? ": the image is attached" : ""}`);
+      case "area": {
+        const where = page(c.ref);
+        const label = c.label.replace(/\s+/g, " ").trim().slice(0, 120) || "figure crop";
+        const addPage = where && !label.split(/[\s()·]+/).includes(where);
+        const description = c.ref.annotationKey
+          ? `selected area${where ? ` on ${where}` : ""} (annotation ${c.ref.annotationKey})`
+          : c.ref.rect
+            ? `${label}${addPage ? ` (${where})` : ""}${c.text ? ` — ${quote(c.text)}` : ""}`
+            : `the whole page ${where}`;
+        focus.push(`- ${description}${c.image ? ": the image is attached" : ""}`);
         if (c.image) images.push(c.image);
         break;
+      }
       case "image":
         if (c.image) { focus.push(`- a picture they pasted (${c.label}): the image is attached`); images.push(c.image); }
         break;

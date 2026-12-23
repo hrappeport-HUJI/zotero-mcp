@@ -1,7 +1,6 @@
 // Quiet Reading Margin header chrome (36px slim row + ⋯ menu), background activity rail,
 // disconnect banner, and reading-only empty state.
 import type { BackgroundRow, PaperKey, Sync } from "../t3/contracts.ts";
-import { RUNTIME_MODE } from "../t3/wire.ts";
 import { env, h, icon, setKids } from "./dom.ts";
 
 // ───────────────────────────── HeaderChrome ─────────────────────────────
@@ -13,7 +12,10 @@ export interface HeaderProps {
   sync: Sync;
   reconciling: boolean;
   detail?: string | undefined;
+  /** The mode this thread runs in. The setting is per new paper, so a thread in another mode is nothing to warn about. */
   runtimeMode: string | null;
+  /** What a new paper would start in: shown only while there is no thread. */
+  configuredRuntimeMode?: string | undefined;
   markCount?: number | undefined;
   /** A notebook vault is configured: offer `⋯ → Draft vault note…`. */
   canDraftNote?: boolean | undefined;
@@ -26,7 +28,7 @@ export interface HeaderCallbacks {
   onReconnect(): void;
   onOpenAgentMarks?(anchorEl: HTMLElement): void;
   onInspectOutgoing?(anchorEl: HTMLElement): void;
-  onToggleSettings?(): void;
+  onToggleSettings?: (() => void) | undefined;
   onDraftNote?(): void;
 }
 
@@ -46,6 +48,9 @@ const SYNC_TIP: Record<Sync, string> = {
   offline: "T3 Code unreachable · Reconnecting…",
 };
 
+const modeNote = (p: Pick<HeaderProps, "runtimeMode" | "configuredRuntimeMode">): string =>
+  p.runtimeMode ? `This thread: ${p.runtimeMode}` : p.configuredRuntimeMode ? `New papers: ${p.configuredRuntimeMode}` : "";
+
 export class HeaderChrome {
   readonly el: HTMLElement;
   private titleEl: HTMLElement;
@@ -58,6 +63,8 @@ export class HeaderChrome {
   private lastProps: HeaderProps | null = null;
   private cb: HeaderCallbacks;
   private outside: (e: Event) => void;
+  /** The document this was made in: `env` may be another window's by the time this is disposed. */
+  private readonly doc = env.doc;
 
   constructor(cb: HeaderCallbacks) {
     this.cb = cb;
@@ -120,7 +127,7 @@ export class HeaderChrome {
       const path = e.composedPath();
       if (!path.includes(this.menuEl) && !path.includes(this.moreBtn)) this.closeMenu(false);
     };
-    env.doc.addEventListener("pointerdown", this.outside, true);
+    this.doc.addEventListener("pointerdown", this.outside, true);
   }
 
   get moreButton(): HTMLButtonElement {
@@ -135,13 +142,7 @@ export class HeaderChrome {
     const state: Sync = p.reconciling && p.sync === "idle" ? "idle" : p.sync;
     const expanded = state === "approval" || state === "offline";
     const label = p.reconciling && p.sync === "offline" ? "Reconnecting" : SYNC_LABEL[state];
-    const modeNote =
-      p.runtimeMode && p.runtimeMode !== RUNTIME_MODE
-        ? `Mode changed in T3: ${p.runtimeMode}`
-        : p.runtimeMode
-          ? `Mode: ${p.runtimeMode}`
-          : "";
-    const tip = [SYNC_TIP[state], modeNote, p.detail].filter(Boolean).join(" · ");
+    const tip = [SYNC_TIP[state], modeNote(p), p.detail].filter(Boolean).join(" · ");
     this.statBtn.dataset.t3 = state;
     this.statBtn.classList.toggle("t3stat--pill", expanded);
     this.statBtn.classList.toggle("t3stat--dot", !expanded);
@@ -206,7 +207,7 @@ export class HeaderChrome {
         h("span.menu__tx", null, h("span.menu__t", null, label)),
       );
     const markCount = p.markCount ?? 0;
-    const modeWarn = !!p.runtimeMode && p.runtimeMode !== RUNTIME_MODE;
+    const note = modeNote(p);
     setKids(
       this.menuEl,
       item(
@@ -241,21 +242,13 @@ export class HeaderChrome {
       p.canDraftNote && this.cb.onDraftNote
         ? item("Draft vault note…", "note", () => this.cb.onDraftNote?.(), false, "hd__menu-note")
         : null,
-      p.runtimeMode
-        ? h(
-            `div.menu__note${modeWarn ? ".menu__note--warn" : ""}`,
-            null,
-            modeWarn
-              ? `Mode changed in T3: ${p.runtimeMode}`
-              : `Mode: ${p.runtimeMode} (read-only)`,
-          )
-        : null,
+      note ? h("div.menu__note", null, note) : null,
       this.cb.onToggleSettings ? item("Settings", "gear", () => this.cb.onToggleSettings?.()) : null,
     );
   }
 
   dispose(): void {
-    env.doc.removeEventListener("pointerdown", this.outside, true);
+    this.doc.removeEventListener("pointerdown", this.outside, true);
   }
 }
 
@@ -296,6 +289,8 @@ export class BackgroundRail {
   private dismissed = new Set<string>();
   private cb: BackgroundRailCallbacks;
   private outside: (e: Event) => void;
+  /** The document this was made in: `env` may be another window's by the time this is disposed. */
+  private readonly doc = env.doc;
 
   constructor(cb: BackgroundRailCallbacks) {
     this.cb = cb;
@@ -317,7 +312,7 @@ export class BackgroundRail {
         this.paint();
       }
     };
-    env.doc.addEventListener("pointerdown", this.outside, true);
+    this.doc.addEventListener("pointerdown", this.outside, true);
   }
 
   update(rows: readonly BackgroundRow[], currentPaperKey?: PaperKey): void {
@@ -430,7 +425,7 @@ export class BackgroundRail {
   }
 
   dispose(): void {
-    env.doc.removeEventListener("pointerdown", this.outside, true);
+    this.doc.removeEventListener("pointerdown", this.outside, true);
   }
 }
 
@@ -447,6 +442,8 @@ export interface ConnBannerProps {
 export interface ConnBannerCallbacks {
   onRetryNow(): void;
   onOpenT3(): void;
+  /** The way back to the settings (and to another agent) while T3 is unreachable; absent in a locked build. */
+  onSettings?: (() => void) | undefined;
 }
 
 export class ConnBanner {
@@ -456,6 +453,7 @@ export class ConnBanner {
   private retryBtn: HTMLButtonElement;
   private openBtn: HTMLButtonElement;
   private timer: number | null = null;
+  private readonly win = env.win;
   private last: ConnBannerProps = { visible: false, reconciling: false };
 
   constructor(cb: ConnBannerCallbacks) {
@@ -476,7 +474,8 @@ export class ConnBanner {
         h("span.conn-banner__i", null, icon("warn")),
         h("div.conn-banner__tx", null, this.titleEl, this.subEl),
       ),
-      h("div.conn-banner__acts", null, this.retryBtn, this.openBtn),
+      h("div.conn-banner__acts", null, this.retryBtn, this.openBtn,
+        cb.onSettings ? h("button.btn.btn--sm.btn--quiet.conn-banner__set", { type: "button", onclick: () => cb.onSettings?.() }, "Settings") : null),
     );
   }
 
@@ -513,7 +512,7 @@ export class ConnBanner {
 
   private startTimer(): void {
     if (this.timer !== null) return;
-    this.timer = env.win.setInterval(() => {
+    this.timer = this.win.setInterval(() => {
       if (!this.last.visible || this.last.retryAt === undefined) {
         this.stopTimer();
         return;
@@ -524,7 +523,7 @@ export class ConnBanner {
 
   private stopTimer(): void {
     if (this.timer !== null) {
-      env.win.clearInterval(this.timer);
+      this.win.clearInterval(this.timer);
       this.timer = null;
     }
   }

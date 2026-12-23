@@ -1,10 +1,11 @@
+import { PIN } from "./fixtures.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { blank, type Paper } from "../../src/t3/papers.ts";
 import { confirmed, project, rewindTarget, rowKey, visible, type Projection, type Row, type Snapshot } from "../../src/t3/projection.ts";
 import { requestCard, response } from "../../src/t3/requests.ts";
 import { handoffs } from "../../src/t3/handoffs.ts";
-import { PIN } from "../../src/t3/wire.ts";
+
 import { replay } from "../../src/ui/transcript.ts";
 
 const types = [
@@ -83,15 +84,15 @@ test("all 27 variants and future items are inert, ordered, and replayable with s
   const rows = [...types, "future"].map(row);
   const s = snapshot(rows.slice().reverse());
   const before = structuredClone(s);
-  const result = project(s, [], blank());
+  const result = project(PIN, s, [], blank());
   assert.equal(result.events.filter((e) => e.t !== "turn_start" && e.t !== "turn_end").length, 24);
-  for (const r of rows) assert(result.meta.has(rowKey("T", r)));
+  for (const r of rows) assert(result.meta.has(rowKey(PIN, "T", r)));
   for (const e of result.events) if (e.t === "tool") assert.equal(result.meta.get(e.id)?.key, e.id);
   assert(!JSON.stringify(result.events).includes("sensitive"));
   assert(result.events.some((e) => e.t === "notice" && e.message.includes("Unsupported")));
   assert(result.events.some((e) => e.t === "plan" && e.entries[0]?.status === "in_progress"));
   assert.deepEqual(s, before);
-  const repeated = project(snapshot([...rows, ...rows]), [], blank());
+  const repeated = project(PIN, snapshot([...rows, ...rows]), [], blank());
   assert.deepEqual(replay(result.events), replay(repeated.events));
   assert.equal(replay(result.events).running, null);
 });
@@ -103,13 +104,13 @@ test("history positions restart, overlapping live records win, distinct messages
   const s = snapshot([next, answer]);
   const page = { items: [first, { ...answer, item: { ...answer.item, text: "old" } }], hasMoreHistory: false, nextCursor: null };
   const pages = [page, page];
-  assert.equal(visible(s, pages).size, 3);
+  assert.equal(visible(s, pages, PIN).size, 3);
   assert.deepEqual(
-    replay(project(s, pages, blank()).events),
-    replay(project(snapshot([first, answer, next]), [], blank()).events),
+    replay(project(PIN, s, pages, blank()).events),
+    replay(project(PIN, snapshot([first, answer, next]), [], blank()).events),
   );
   assert(confirmed(s, pages, "M0"));
-  assert.notEqual(rowKey("T", first), rowKey("T", { ...first, sourceThreadId: "T2" }));
+  assert.notEqual(rowKey(PIN, "T", first), rowKey(PIN, "T", { ...first, sourceThreadId: "T2" }));
 });
 test("optimistic user replaced once by ID, journal defines origin, untouched history stays elsewhere", () => {
   const paper: Paper = {
@@ -127,36 +128,36 @@ test("optimistic user replaced once by ID, journal defines origin, untouched his
       payload: { text: "text0" },
     },
   };
-  const pending = project(snapshot([]), [], paper, true);
+  const pending = project(PIN, snapshot([]), [], paper, true);
   assert.equal(pending.meta.get("M0")?.pending, "sending");
-  assert.equal(project(null, [], paper).meta.get("M0")?.pending, "uncertain");
+  assert.equal(project(PIN, null, [], paper).meta.get("M0")?.pending, "uncertain");
   const s = snapshot([row("user_message", 0), row("assistant_message", 1), row("user_message", 2)]);
-  const done = project(s, [], paper);
+  const done = project(PIN, s, [], paper);
   assert.deepEqual(done.events[0], pending.events[0]);
   assert.equal(done.meta.get("M0")?.pending, undefined);
   assert.equal(done.meta.get("M0")?.origin, "zotero");
   assert.equal(done.meta.get("M2")?.origin, "elsewhere");
   assert.equal(done.events.filter((e) => e.t === "user").length, 2);
-  assert.deepEqual(done, project(s, [], { ...paper, pending: null, sent: { M0: { chips: [], prefixLength: 4 } } }));
+  assert.deepEqual(done, project(PIN, s, [], { ...paper, pending: null, sent: { M0: { chips: [], prefixLength: 4 } } }));
 });
 test("a waiting run blocks before visible text, pending approval wins, closed and rolled back runs stop", () => {
   const s = snapshot([]);
   const run = s.projection.runs[0]!;
   run.status = "waiting";
-  assert.equal(project(s, [], blank()).sync, "working");
+  assert.equal(project(PIN, s, [], blank()).sync, "working");
   s.projection.runtimeRequests.push({ id: "Q", status: "pending" });
-  assert.equal(project(s, [], blank()).sync, "approval");
+  assert.equal(project(PIN, s, [], blank()).sync, "approval");
   s.projection.visibleTurnItems.push(row("assistant_message", 1));
-  assert(replay(project(s, [], blank()).events).running);
+  assert(replay(project(PIN, s, [], blank()).events).running);
   run.status = "interrupted";
-  assert.equal(replay(project(s, [], blank()).events).running, null);
+  assert.equal(replay(project(PIN, s, [], blank()).events).running, null);
   run.status = "rolled_back";
-  assert.equal(project(s, [], blank()).events.length, 0);
+  assert.equal(project(PIN, s, [], blank()).events.length, 0);
 });
 
 test("a command, reply and checkpoint in one run share a bubble, separate answers keep separate IDs", () => {
   const s = snapshot([row("user_message", 0), row("command_execution", 1), row("assistant_message", 2), row("checkpoint", 3)]);
-  const state = project(s, [], blank());
+  const state = project(PIN, s, [], blank());
   const messages = replay(state.events).messages;
   assert.equal(messages.length, 2);
   const reply = messages[1]!;
@@ -167,7 +168,7 @@ test("a command, reply and checkpoint in one run share a bubble, separate answer
   );
   assert.equal(state.meta.get(reply.id)?.messageId, "M2");
   s.projection.visibleTurnItems.push(row("assistant_message", 4));
-  assert.equal(replay(project(s, [], blank()).events).messages.length, 3);
+  assert.equal(replay(project(PIN, s, [], blank()).events).messages.length, 3);
 });
 
 test("message, turn-item and plan deltas use UTF-16 offsets and validate mirrors atomically", async () => {
@@ -196,8 +197,8 @@ test("message, turn-item and plan deltas use UTF-16 offsets and validate mirrors
   const fresh = structuredClone(s);
   for (const r of fresh.projection.visibleTurnItems)
     r.item[r === fresh.projection.visibleTurnItems[2] ? "markdown" : "text"] = "🙂x";
-  const a = project(third, [], blank()),
-    b = project(fresh, [], blank());
+  const a = project(PIN, third, [], blank()),
+    b = project(PIN, fresh, [], blank());
   assert.deepEqual([...a.meta.keys()], [...b.meta.keys()]);
   assert.deepEqual(replay(a.events), replay(b.events));
 });
@@ -216,16 +217,16 @@ test("attribution follows the historical attempt, provider report outranks reque
     model: "requested",
     options: [{ id: "thought_level", value: "high" }],
   };
-  const { meta } = project(s, [], blank());
-  assert.deepEqual(meta.get(rowKey("T", a))!.attribution, {
+  const { meta } = project(PIN, s, [], blank());
+  assert.deepEqual(meta.get(rowKey(PIN, "T", a))!.attribution, {
     basis: "reported",
     driver: "historical",
     instanceId: "other",
     model: "actual",
     effort: "high",
   });
-  assert.equal(meta.get(rowKey("T", b))!.attribution?.basis, "requested");
-  assert.equal(meta.get(rowKey("T", c))!.attribution?.basis, "unknown");
+  assert.equal(meta.get(rowKey(PIN, "T", b))!.attribution?.basis, "requested");
+  assert.equal(meta.get(rowKey(PIN, "T", c))!.attribution?.basis, "unknown");
 });
 
 test("same-slot claim must match name, type, size and MIME even when final ID differs", async () => {
@@ -295,7 +296,7 @@ test("pending requests outside the bounded window direct the reader to T3", () =
   const items = [row("approval_request", 1), row("user_input_request", 2)];
   for (const r of items)
     s.projection.runtimeRequests.push({ id: r.item.requestId!, status: "pending", responseCapability: { type: "live" } });
-  const result = project(s, [{ items, nextCursor: null, hasMoreHistory: false }], blank());
+  const result = project(PIN, s, [{ items, nextCursor: null, hasMoreHistory: false }], blank());
   assert.equal(result.requests.length, 2);
   for (const card of result.requests) {
     assert.equal(card.status, "pending");
@@ -347,19 +348,19 @@ test("only completed local-thread assistant rows propose, with stable origin and
     ],
   };
   const s = snapshot(rows);
-  const view = project(s, [], paper, false, origin);
+  const view = project(PIN, s, [], paper, false, origin);
   assert.equal(view.marks.length, 1);
   assert.equal(view.marks[0]!.anchorId, "a");
-  const key = rowKey("T", rows[1]!);
+  const key = rowKey(PIN, "T", rows[1]!);
   assert.equal(view.marks[0]!.batchId, key);
   const ev = view.events.find((e) => e.t === "text");
   assert(ev?.t === "text");
   assert.deepEqual(view.meta.get(ev.turn)?.proposalIds, [view.marks[0]!.id]);
   assert.equal(view.meta.get(ev.turn)?.origin, "elsewhere");
   assert.deepEqual(view.meta.get(key)?.anchorIds, ["a"]);
-  assert.deepEqual(project(s, [], { ...paper, anchors: view.anchors }, false, origin).anchors, view.anchors);
+  assert.deepEqual(project(PIN, s, [], { ...paper, anchors: view.anchors }, false, origin).anchors, view.anchors);
   assert.deepEqual(
-    project(s, [], paper, false, { ...origin, key: "2:CM6LVVL5", libraryPath: "groups/500" }).meta.get(key)?.anchorIds,
+    project(PIN, s, [], paper, false, { ...origin, key: "2:CM6LVVL5", libraryPath: "groups/500" }).meta.get(key)?.anchorIds,
     [],
   );
 });
@@ -389,12 +390,12 @@ test("an explicit reference pairs earlier answers, ambiguous corrections stay un
       },
     ],
   };
-  const v = project(snapshot(rows), [], p, false, origin);
-  const [first, revision] = rows.map((r) => rowKey("T", r));
+  const v = project(PIN, snapshot(rows), [], p, false, origin);
+  const [first, revision] = rows.map((r) => rowKey(PIN, "T", r));
   assert.deepEqual(v.corrections, [{ by: "reference", originalKey: first, revisionKey: revision, anchorId: "A" }]);
   assert.deepEqual(
     v.anchors[0]?.rowKeys,
-    rows.slice(0, 3).map((r) => rowKey("T", r)),
+    rows.slice(0, 3).map((r) => rowKey(PIN, "T", r)),
   );
   assert.equal(v.meta.get(revision!)?.revises, first);
   assert.deepEqual(v.meta.get(first!)?.revisedBy, [revision]);
@@ -414,7 +415,7 @@ test("only assistant correction headings pair, with no guessing for partial hist
         kind: "area",
         label: "Figure",
         state: "linked",
-        rowKeys: rows.map((r) => rowKey("T", r)),
+        rowKeys: rows.map((r) => rowKey(PIN, "T", r)),
         ref: { libraryID: 1, attachmentKey: origin.attachmentKey },
       },
     ],
@@ -428,19 +429,19 @@ test("only assistant correction headings pair, with no guessing for partial hist
     "Yes.",
     "Revision: M99",
     "Correction: message unknown",
-    "Correction: " + rowKey("other", rows[0]!),
+    "Correction: " + rowKey(PIN, "other", rows[0]!),
     "Correction: turn-item:unloaded",
-    "Correction: " + rowKey("T", row("assistant_message", 999)),
+    "Correction: " + rowKey(PIN, "T", row("assistant_message", 999)),
     "Revised answer: " + crypto.randomUUID(),
   ]) {
     rows[2]!.item.text = text;
-    assert.deepEqual(project(s, [], paper, false, origin).corrections, [], text);
+    assert.deepEqual(project(PIN, s, [], paper, false, origin).corrections, [], text);
   }
   for (const text of ["  **Correction:** M1", "Revision — updated", "Revised answer: updated"]) {
     rows[2]!.item.text = text;
     const paged = { ...s, hasMoreHistory: true, historyCursor: "more" };
-    assert.deepEqual(project(paged, [], paper, false, origin).corrections, []);
-    const complete = project(paged, [{ items: [], hasMoreHistory: false, nextCursor: null }], paper, false, origin);
+    assert.deepEqual(project(PIN, paged, [], paper, false, origin).corrections, []);
+    const complete = project(PIN, paged, [{ items: [], hasMoreHistory: false, nextCursor: null }], paper, false, origin);
     assert.equal(complete.corrections[0]?.by, "reference");
   }
 });
@@ -454,7 +455,7 @@ test("interrupted run suppresses duplicate notices/checkpoints and keeps one not
     row("checkpoint", 4),
   ]);
   s.projection.runs[0]!.status = "interrupted";
-  const proj = project(s, [], blank());
+  const proj = project(PIN, s, [], blank());
   const tr = replay(proj.events);
   assert.equal(tr.messages.length, 2);
   assert.equal(tr.messages[1]!.role, "assistant");
@@ -468,7 +469,7 @@ test("interrupted run suppresses duplicate notices/checkpoints and keeps one not
     row("checkpoint", 3),
   ]);
   noAsst.projection.runs[0]!.status = "interrupted";
-  const noAsstProj = project(noAsst, [], blank());
+  const noAsstProj = project(PIN, noAsst, [], blank());
   assert.equal(noAsstProj.events.filter((e) => e.t === "notice").length, 1);
   assert.equal(noAsstProj.events.find((e) => e.t === "notice")?.t, "notice");
 });
@@ -493,12 +494,12 @@ test("assistant replies inherit zotero origin from their run while user_message 
     ...blank(),
     sent: { M0: { chips: [], prefixLength: 0, runId: "RZ" } },
   };
-  const { meta } = project(s, [], paper);
-  assert.equal(meta.get(rowKey("T", uZ))?.origin, "zotero");
-  assert.equal(meta.get(rowKey("T", aZ))?.origin, "zotero");
-  assert.equal(meta.get(rowKey("T", uT))?.origin, "elsewhere");
-  assert.equal(meta.get(rowKey("T", aT))?.origin, "elsewhere");
-  assert.equal(meta.get(rowKey("T", uForeignSameRun))?.origin, "elsewhere");
+  const { meta } = project(PIN, s, [], paper);
+  assert.equal(meta.get(rowKey(PIN, "T", uZ))?.origin, "zotero");
+  assert.equal(meta.get(rowKey(PIN, "T", aZ))?.origin, "zotero");
+  assert.equal(meta.get(rowKey(PIN, "T", uT))?.origin, "elsewhere");
+  assert.equal(meta.get(rowKey(PIN, "T", aT))?.origin, "elsewhere");
+  assert.equal(meta.get(rowKey(PIN, "T", uForeignSameRun))?.origin, "elsewhere");
 });
 
 test("local optimistic and confirmed rows slice exactly their prefix, older native sends only drop the link", () => {
@@ -512,14 +513,14 @@ test("local optimistic and confirmed rows slice exactly their prefix, older nati
     chips, prefixLength: prefix.length, payload: { initialMessage: { text: prefix + question } },
   };
   const expected = { t: "user", id: "M0", text: question, chips };
-  assert.deepEqual(project(null, [], p).events[0], expected);
+  assert.deepEqual(project(PIN, null, [], p).events[0], expected);
   const current = row("user_message", 0), older = row("user_message", 1);
   current.item.text = prefix + question;
   older.item.text = link + "Older?";
   p.sent.M0 = p.pending;
   p.pending = null;
   p.sent.M1 = { chips, prefixLength: 0 };
-  assert.deepEqual(project(snapshot([current, older]), [], p).events, [expected, { ...expected, id: "M1", text: "Older?" }]);
+  assert.deepEqual(project(PIN, snapshot([current, older]), [], p).events, [expected, { ...expected, id: "M1", text: "Older?" }]);
 });
 
 test("native context strips with no local send and joins paged attachments, local image slots and legacy prefixes", () => {
@@ -542,7 +543,7 @@ test("native context strips with no local send and joins paged attachments, loca
   local.item.context = context;
   paper.sent.M3 = { prefixLength: 7, chips: [] };
   const s = snapshot([local, old]);
-  const v = project(s, [{
+  const v = project(PIN, s, [{
     items: [remote], nextCursor: null, hasMoreHistory: false,
     messages: [{ role: "user", text: remote.item.text, id: "M1", context, attachments: [{ ...file, id: "b" }] }],
   }], paper);
@@ -551,17 +552,17 @@ test("native context strips with no local send and joins paged attachments, loca
   assert.deepEqual(users.flatMap((e) => e.chips.map((c) => [c.attachmentId, c.slot])), [["b", 0], [undefined, undefined], ["a", 0]]);
   for (const id of ["M1", "M2"]) assert.deepEqual(JSON.parse(v.meta.get(id)!.sentContext!), context);
   delete local.item.context;
-  assert.deepEqual(JSON.parse(project(s, [], paper).meta.get("M2")!.sentContext!), { local: true });
+  assert.deepEqual(JSON.parse(project(PIN, s, [], paper).meta.get("M2")!.sentContext!), { local: true });
   local.item.context = { version: 1, records: [] };
   s.projection.messages.push({ role: "user", id: "M2", text: "local", context });
-  assert.deepEqual(JSON.parse(project(s, [], paper).meta.get("M2")!.sentContext!), context);
+  assert.deepEqual(JSON.parse(project(PIN, s, [], paper).meta.get("M2")!.sentContext!), context);
   delete paper.sent.M2.contextJson;
-  assert.deepEqual(JSON.parse(project(s, [], paper).meta.get("M2")!.sentContext!), context);
+  assert.deepEqual(JSON.parse(project(PIN, s, [], paper).meta.get("M2")!.sentContext!), context);
   s.projection.messages[0]!.context = { version: 1, records: [] };
   const history = { items: [], nextCursor: null, hasMoreHistory: false,
     messages: [{ role: "user", id: "M2", text: "local", context }] };
-  assert.deepEqual(JSON.parse(project(s, [history], paper).meta.get("M2")!.sentContext!), context);
-  assert.equal(project(s, [], paper).meta.get("M2")!.sentContext, undefined);
+  assert.deepEqual(JSON.parse(project(PIN, s, [history], paper).meta.get("M2")!.sentContext!), context);
+  assert.equal(project(PIN, s, [], paper).meta.get("M2")!.sentContext, undefined);
 });
 
 test("only Codex workspace preparation disappears and a handoff produces one divider without a notice", () => {
@@ -570,10 +571,10 @@ test("only Codex workspace preparation disappears and a handoff produces one div
   for (const r of [prep, cmd]) Object.assign(r.item, { title: "Workspace ready", input: "Preparing workspace" });
   const divider = row("handoff", 0);
   divider.item.contextHandoffId = "H";
-  const v = project(snapshot([divider, prep, cmd, answer, row("assistant_message", 4)]), [], blank());
-  assert.equal(v.meta.get(rowKey("T", divider))?.handoffId, "H");
+  const v = project(PIN, snapshot([divider, prep, cmd, answer, row("assistant_message", 4)]), [], blank());
+  assert.equal(v.meta.get(rowKey(PIN, "T", divider))?.handoffId, "H");
   assert(!v.events.some((e) => e.t === "notice"));
-  assert.deepEqual(v.events.filter((e) => e.t === "tool").map((e) => e.id), [rowKey("T", cmd)]);
+  assert.deepEqual(v.events.filter((e) => e.t === "tool").map((e) => e.id), [rowKey(PIN, "T", cmd)]);
   assert.deepEqual(v.events.filter((e) => e.t === "turn_start").map((e) => v.meta.get(e.turn)?.handoffId), ["H", undefined]);
 });
 
@@ -584,7 +585,7 @@ test("streamed proposal JSON stays off the feed and the raw complete answer stil
   answer.item.streaming = true;
   const s = snapshot([answer]);
   const check = (streaming: boolean) => {
-    const v = project(s, [], blank(), false, o);
+    const v = project(PIN, s, [], blank(), false, o);
     const text = v.events.find((e) => e.t === "text")!;
     assert.equal(text.delta, "Answer");
     assert.equal(!!v.meta.get(text.turn)?.marksPendingStream, streaming);
@@ -603,12 +604,12 @@ test("a rejected complete marks block leaves a hint and preserves the original a
     const raw = "Answer\n<details open>\n```za-marks\n" + body + "\n```\n</details>";
     answer.item.text = raw;
     const s = snapshot([answer]);
-    const view = project(s, [], blank(), false, o);
+    const view = project(PIN, s, [], blank(), false, o);
     assert.deepEqual(view.marks, []);
     assert.equal(view.events.find((e) => e.t === "text")!.delta, "Answer\n\nNo valid PDF marks were found in this reply.");
     assert.equal(answer.item.text, raw);
     answer.item.streaming = true;
-    assert.equal(project(s, [], blank(), false, o).events.find((e) => e.t === "text")!.delta, "Answer");
+    assert.equal(project(PIN, s, [], blank(), false, o).events.find((e) => e.t === "text")!.delta, "Answer");
   }
 });
 
@@ -704,12 +705,12 @@ test("rewindTarget enforces T3 rollback preconditions across non-git checkpoints
 
 test("project populates meta.rewind only when eligible and suppresses when canRewind is false or pending exists", () => {
   const s: Snapshot = { snapshotSequence: 1, hasMoreHistory: false, historyCursor: null, projection: rewindFixture() };
-  const idle = project(s, [], blank(), false, undefined, true);
+  const idle = project(PIN, s, [], blank(), false, undefined, true);
   assert.deepEqual(idle.meta.get("M1")?.rewind, { laterTurns: 1 });
   assert.deepEqual(idle.meta.get("M2")?.rewind, { laterTurns: 0 });
-  assert.equal(idle.meta.get("M1")?.rewind, idle.meta.get(rowKey("T", s.projection.visibleTurnItems[0]!))?.rewind);
+  assert.equal(idle.meta.get("M1")?.rewind, idle.meta.get(rowKey(PIN, "T", s.projection.visibleTurnItems[0]!))?.rewind);
 
-  const blocked = project(s, [], blank(), false, undefined, false);
+  const blocked = project(PIN, s, [], blank(), false, undefined, false);
   assert.equal(blocked.meta.get("M1")?.rewind, undefined);
   assert.equal(blocked.meta.get("M2")?.rewind, undefined);
 
@@ -718,7 +719,7 @@ test("project populates meta.rewind only when eligible and suppresses when canRe
     commandId: "C", messageId: "MP", threadId: "T", kind: "send", stage: "uncertain",
     payload: { text: "waiting" }, at, draftRevision: 0, chips: [], prefixLength: 0,
   };
-  const pendingView = project(s, [], withPending, false, undefined, true);
+  const pendingView = project(PIN, s, [], withPending, false, undefined, true);
   assert.equal(pendingView.meta.get("M1")?.rewind, undefined);
   assert.equal(pendingView.meta.get("MP")?.rewind, undefined);
 });
@@ -733,7 +734,7 @@ test("za-note suppresses streamed JSON and carries a complete proposal and hando
     answer.item.streaming = streaming;
     answer.item.text = "Answer\n<details><summary>Suggested note</summary>" +
       (streaming ? validNote.slice(0, 20) : validNote + "</details>");
-    const view = project(snapshot([answer]), [], blank(), false, noteOrigin);
+    const view = project(PIN, snapshot([answer]), [], blank(), false, noteOrigin);
     const text = view.events.find((e) => e.t === "text")!;
     assert.equal(text.delta, "Answer");
     const meta = view.meta.get(text.turn)!;
@@ -747,7 +748,7 @@ test("za-note hints only for malformed completed replies, independently of PDF m
   const answer = row("assistant_message", 1);
   for (const prefix of ["", "Answer\n"]) {
     answer.item.text = prefix + "```za-note\n{}\n```";
-    const view = project(snapshot([answer]), [], blank(), false, noteOrigin);
+    const view = project(PIN, snapshot([answer]), [], blank(), false, noteOrigin);
     assert.equal(view.events.find((e) => e.t === "text")!.delta,
       (prefix ? "Answer\n\n" : "") + "Could not parse the suggested vault note.");
   }
@@ -758,7 +759,7 @@ test("za-marks and za-note in one answer both survive projection", () => {
   answer.item.text = "Answer\n```za-marks\n" +
     JSON.stringify({ v: 1, attachmentKey: noteOrigin.attachmentKey, marks: [{ page: 1, kind: "note", at: [0, 1] }] }) +
     "\n```\n" + validNote;
-  const view = project(snapshot([answer]), [], blank(), false, noteOrigin);
+  const view = project(PIN, snapshot([answer]), [], blank(), false, noteOrigin);
   const text = view.events.find((e) => e.t === "text")!;
   assert.equal(text.delta, "Answer");
   assert.equal(view.marks.length, 1);
@@ -773,7 +774,7 @@ test("a note inside a marks disclosure still counts toward the one-note limit", 
   }) + "\n```";
   for (const duplicate of [false, true]) {
     answer.item.text = "Answer\n<details>\n" + marks + "\n" + validNote + "</details>" + (duplicate ? "\n" + validNote : "");
-    const view = project(snapshot([answer]), [], blank(), false, noteOrigin);
+    const view = project(PIN, snapshot([answer]), [], blank(), false, noteOrigin);
     const text = view.events.find((e) => e.t === "text")!;
     assert.equal(text.delta, duplicate ? "Answer\n\nCould not parse the suggested vault note." : "Answer");
     assert.equal(view.meta.get(text.turn)?.noteProposal?.title, duplicate ? undefined : "Claim");

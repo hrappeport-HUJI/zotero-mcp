@@ -1,7 +1,9 @@
 // The settings half of the host, shared by the panel (host.ts builds on it) and Zotero's Settings pane (prefpane.ts).
 // Settings live in one pref; each host caches it parsed, and a pref observer drops the cache and tells the UI when
 // another window wrote it, so a change in the pane shows in every open panel at once, and the other way round.
-import type { BackendId, PanelSettings, SettingsHost } from "../types.ts";
+import type { BackendId, PanelSettings, SettingsHost, Spawner } from "../types.ts";
+import { createT3Setup } from "./t3-setup.ts";
+import { T3_TRIAL_LOCKED } from "../t3/wire.ts";
 import { withDefaults } from "./defaults.ts";
 import { createImages } from "./image.ts";
 import { createSkills } from "./skills.ts";
@@ -10,7 +12,7 @@ import { PREFIX, prefs } from "./settings.ts";
 import { createStore } from "./store.ts";
 import { t } from "../i18n.ts";
 
-export function createSettingsHost(opts: { version: string; win: any; dataDir: string }) {
+export function createSettingsHost(opts: { version: string; win: any; dataDir: string }, spawner: Spawner) {
   const { win, dataDir } = opts;
   // Where chats run. Visible and predictable (~/Documents/Zotero-Agent) rather than buried in the profile, so a chat can
   // be continued from a terminal; the user can point it anywhere in the settings.
@@ -46,6 +48,8 @@ export function createSettingsHost(opts: { version: string; win: any; dataDir: s
   // Everything but the runtime, which the panel and the pane each bring.
   const host: Omit<SettingsHost, "runtime"> = {
     getSettings: settings,
+    t3Locked: T3_TRIAL_LOCKED,
+    t3Setup: createT3Setup({ dataDir, spawner, getSettings: settings, t3Locked: T3_TRIAL_LOCKED }),
     async setSettings(patch) { write(JSON.stringify({ ...prefs.json("settings", {}), ...patch })); },
     async resetSettings() { write(""); await images.remove(); },
     setApiKey: keychain.setApiKey,

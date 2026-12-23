@@ -245,8 +245,12 @@ function cropMode(
   clearPointer: () => void,
   onDone: (rect: Box) => void,
   onCancel: () => void,
+  mode: "button" | "hold-c" = "button",
+  win?: any,
 ) {
   const doc = layer.ownerDocument;
+  const isHold = mode === "hold-c";
+  const frameWin = doc.defaultView;
   const outer = paddedFigureRect(c.rect, 0.03);
   const surface = doc.createElement("div");
   surface.className = "za-fig-surface";
@@ -299,14 +303,14 @@ function cropMode(
       place(cropBox, stageRect);
       if (!cropBox.parentElement) surface.append(cropBox);
       setHandlesVisible(!drag || drag.mode !== "draw");
-      status.textContent = "Adjust crop · Enter or";
+      status.textContent = isHold ? "Adjust crop · release C to finish" : "Adjust crop · Enter or";
       fullBtn.style.display = "none";
-      doneBtn.style.display = "";
+      doneBtn.style.display = isHold ? "none" : "";
     } else {
       surface.classList.add("za-fig-surface--draw");
       cropBox.remove();
-      status.textContent = "Drag to crop ·";
-      fullBtn.style.display = "";
+      status.textContent = isHold ? "Drag to crop · release C to finish" : "Drag to crop ·";
+      fullBtn.style.display = isHold ? "none" : "";
       doneBtn.style.display = "none";
     }
   }
@@ -330,10 +334,35 @@ function cropMode(
     clearPointer();
     doc.removeEventListener("keydown", key, true);
     doc.removeEventListener("pointerdown", outside, true);
+    if (isHold) {
+      doc.removeEventListener("keyup", onHoldEnd, true);
+      if (win && win !== doc) win.removeEventListener?.("keyup", onHoldEnd, true);
+      frameWin?.removeEventListener?.("blur", onHoldBlur);
+      if (win && win !== frameWin) win.removeEventListener?.("blur", onHoldBlur);
+    }
     strip.remove();
     surface.remove();
     layer.classList.remove("za-fig-layer--cropping");
     return true;
+  }
+
+  function finishHold() {
+    if (drag) releaseDrag();
+    const valid = stageRect && subCropToPageRect({ x: stageRect[0], y: stageRect[1], w: stageRect[2], h: stageRect[3] }, outer);
+    if (valid) confirm();
+    else cancel();
+  }
+
+  function onHoldEnd(e: KeyboardEvent) {
+    if (!isHold || e.key.toLowerCase() !== "c") return;
+    e.preventDefault();
+    e.stopPropagation();
+    finishHold();
+  }
+
+  function onHoldBlur() {
+    if (!isHold) return;
+    finishHold();
   }
 
   function cancel() {
@@ -376,9 +405,19 @@ function cropMode(
 
   doc.addEventListener("keydown", key, true);
   doc.addEventListener("pointerdown", outside, true);
+  if (isHold) {
+    doc.addEventListener("keyup", onHoldEnd, true);
+    if (win && win !== doc) win.addEventListener?.("keyup", onHoldEnd, true);
+    frameWin?.addEventListener?.("blur", onHoldBlur);
+    if (win && win !== frameWin) win.addEventListener?.("blur", onHoldBlur);
+  }
   fullBtn.addEventListener("click", (e) => {
     e.stopPropagation();
     stageRect = pageRectToStageRect(c.rect, outer);
+    if (!isHold && initialPageRect === null) {
+      confirm();
+      return;
+    }
     paint();
     surface.focus?.({ preventScroll: true });
   });
@@ -439,6 +478,10 @@ function cropMode(
       const w = Math.abs(p.x - finished.x0);
       const h = Math.abs(p.y - finished.y0);
       stageRect = subCropToPageRect({ x, y, w, h }, outer) ? [x, y, w, h] : null;
+      if (!isHold && initialPageRect === null && stageRect) {
+        confirm();
+        return;
+      }
     } else {
       stageRect = resizeCropRect(finished.start, finished.mode, p.x - finished.x0, p.y - finished.y0);
     }
@@ -711,11 +754,11 @@ function mountPage(
       handle.disabled = true;
       try { await add(crop); } finally { handle.disabled = false; }
     });
-    const reCrop = button(bar, "za-fig-crop", "", "Adjust crop");
+    const reCrop = button(bar, "za-fig-crop", "", "Adjust crop (or hold C)");
     reCrop.append(cropIcon(doc));
     reCrop.addEventListener("click", () => {
       if (!canUse()) return;
-      openCrop(figure, rect);
+      openCrop(figure, rect, "button");
     });
     const clearBtn = button(bar, "za-fig-clear", "×", "Clear crop");
     clearBtn.addEventListener("click", () => {
@@ -739,7 +782,7 @@ function mountPage(
     selection.selectCrop(n, crop);
   }
 
-  function openCrop(c: FigureCandidate, initialRect: Rect | null) {
+  function openCrop(c: FigureCandidate, initialRect: Rect | null, mode: "button" | "hold-c" = "button") {
     exitCrop?.();
     cancelDrag?.();
     const restore = readyCrop ? { figure: readyCrop.figure, rect: readyCrop.crop.rect as Box } : null;
@@ -759,6 +802,8 @@ function mountPage(
         selection.setCropping(false);
         if (restore) mountReadyCrop(restore.figure, restore.rect);
       },
+      mode,
+      reader._window,
     );
   }
 
@@ -780,11 +825,11 @@ function mountPage(
       handle.disabled = true;
       try { await add(cropOf(c)); } finally { handle.disabled = false; }
     });
-    const cropBtn = button(bar, "za-fig-crop", "", "Crop subfigure(s)");
+    const cropBtn = button(bar, "za-fig-crop", "", "Crop subfigure (or hold C)");
     cropBtn.append(cropIcon(doc));
     cropBtn.addEventListener("click", () => {
       if (!canUse()) return;
-      openCrop(c, null);
+      openCrop(c, null, "button");
     });
     const clearBtn = button(bar, "za-fig-clear", "×", "Clear figure highlight");
     clearBtn.addEventListener("click", () => {
@@ -875,6 +920,18 @@ function mountPage(
     layer,
     applySelection,
     clearSelection: clearVisualSelection,
+    startHoldCrop() {
+      if (!canUse() || exitCrop || cancelDrag) return false;
+      if (readyCrop) {
+        openCrop(readyCrop.figure, readyCrop.crop.rect, "hold-c");
+        return true;
+      }
+      if (selectedCandidate) {
+        openCrop(selectedCandidate, null, "hold-c");
+        return true;
+      }
+      return false;
+    },
     tool(active: boolean) {
       layer.classList.toggle("za-fig-layer--tool", active);
       if (active) {
@@ -908,6 +965,7 @@ function watchReader(reader: any, doc: Document, bus: any, opts: Options, drag: 
   const mounted = new Map<number, ReturnType<typeof mountPage>>();
   const detections = new WeakMap<HTMLElement, Promise<FigureCandidate[]>>();
   let closed = false, toolActive = usingTool(reader), cropping = false, hasSelection = false;
+  let activePageNum: number | null = null;
   const current = () => !closed && opts.allowed() && live(reader) && reader._item.key === origin.attachmentKey &&
     `${att.libraryID}:${(att.parentItem ?? att).key}` === origin.key;
   const canUse = () => current() && !usingTool(reader);
@@ -920,6 +978,7 @@ function watchReader(reader: any, doc: Document, bus: any, opts: Options, drag: 
         else entry.clearSelection();
       }
       hasSelection = true;
+      activePageNum = pageNum;
       opts.select?.({
         origin,
         crop: {
@@ -937,10 +996,12 @@ function watchReader(reader: any, doc: Document, bus: any, opts: Options, drag: 
         if (n !== pageNum) entry.clearSelection();
       }
       hasSelection = true;
+      activePageNum = pageNum;
       opts.select?.({ origin, crop });
     },
     clear(notify = true) {
       for (const entry of mounted.values()) entry.clearSelection();
+      activePageNum = null;
       if (hasSelection) {
         hasSelection = false;
         if (notify) opts.select?.(null);
@@ -953,10 +1014,28 @@ function watchReader(reader: any, doc: Document, bus: any, opts: Options, drag: 
   };
 
   function onDocKey(e: KeyboardEvent) {
-    if (e.key !== "Escape" || cropping || !hasSelection) return;
+    if (e.key === "Escape") {
+      if (cropping || !hasSelection || e.currentTarget !== doc) return;
+      e.preventDefault();
+      e.stopPropagation();
+      selection.clear(true);
+      return;
+    }
+    if (e.key.toLowerCase() !== "c" || e.repeat || e.metaKey || e.ctrlKey || e.altKey || cropping || !hasSelection || !canUse()) return;
+    if (e.currentTarget === reader._window) {
+      const tabID = reader._tabID;
+      const selectedID = unwrap(reader._window)?.Zotero_Tabs?.selectedID;
+      if (tabID && selectedID && tabID !== selectedID) return;
+    }
+    if (
+      (e.target as HTMLElement | null)?.isContentEditable ||
+      closestMatch(e.target, "input, textarea, select, [contenteditable], #zmc-panel")
+    )
+      return;
+    const entry = activePageNum != null ? mounted.get(activePageNum) : undefined;
+    if (!entry?.startHoldCrop()) return;
     e.preventDefault();
     e.stopPropagation();
-    selection.clear(true);
   }
 
   async function add(crop: Crop) {
@@ -1030,6 +1109,7 @@ function watchReader(reader: any, doc: Document, bus: any, opts: Options, drag: 
   function dispose() {
     closed = true;
     doc.removeEventListener("keydown", onDocKey, true);
+    if (reader._window && reader._window !== doc) reader._window.removeEventListener?.("keydown", onDocKey, true);
     try { bus.off("pagerendered", onRender); } catch { /* unloaded PDF.js */ }
     try { bus.off("pagesloaded", onLoad); } catch { /* unloaded PDF.js */ }
     style.remove();
@@ -1037,11 +1117,13 @@ function watchReader(reader: any, doc: Document, bus: any, opts: Options, drag: 
     mounted.clear();
     if (hasSelection) {
       hasSelection = false;
+      activePageNum = null;
       opts.select?.(null);
     }
   }
   try {
     doc.addEventListener("keydown", onDocKey, true);
+    if (reader._window && reader._window !== doc) reader._window.addEventListener?.("keydown", onDocKey, true);
     bus.on("pagerendered", onRender);
     bus.on("pagesloaded", onLoad);
     doc.head.append(style);

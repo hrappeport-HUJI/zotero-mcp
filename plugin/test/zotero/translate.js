@@ -48,11 +48,12 @@ async function main(ctx) {
   ctx.waitFor = (fn, what, ms) => waitFor(fn, what, ms).catch((e) => { throw new Error(`${e.message}; popup: ${popup() ? popup().textContent.slice(0, 300) : "none"}`); });
 
   // 1. the handler is cheap and synchronous: it builds the button and loads nothing (the preload waits for idle)
+  const before = ctx.plugin.timing.panelLoadMs;
   const h0 = win.performance.now();
   const parts = [];
   ctx.plugin.onSelectionPopup({ reader, doc, params: { annotation: { text: "probe" } }, append: (...els) => parts.push(...els) });
   out.handlerMs = win.performance.now() - h0;
-  check(parts.length === 1 && ctx.plugin.timing.panelLoadMs === null, "the handler returns having loaded nothing");
+  check(parts.length === 1 && ctx.plugin.timing.panelLoadMs === before, "the handler returns having loaded nothing");
   // the button, in the reader's own style; none for a blank selection
   select("   ");
   await ctx.sleep(300);
@@ -65,7 +66,8 @@ async function main(ctx) {
   check(btn.classList.contains("toolbar-button") && btn.classList.contains("wide-button"), "styled like the reader's own: " + btn.className);
   // Translate has never been pressed on this profile: a selection (far more often a highlight) starts nothing by itself.
   await ctx.sleep(1200);
-  check(!ctx.plugin.translate && ctx.plugin.timing.panelLoadMs === null, "a selection alone loads nothing and starts no agent");
+  // An open reader may warm panel.js for reading menus.
+  check(!ctx.plugin.translate && injected.loaded() === null, "a selection alone starts no translator session or chat panel");
   // The pointer reaching the button does: exactly one session, however many popups follow.
   btn.dispatchEvent(new doc.defaultView.PointerEvent("pointerenter"));
   await ctx.waitFor(() => ctx.plugin.translate?.translator.stats().started === 1 && ctx.plugin.translate.translator.stats().session, "the preload started one session", 15000);

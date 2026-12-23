@@ -1,7 +1,9 @@
 // Size budgets for the shipped bundles (minified, as released).
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { statSync } from "node:fs";
+import { existsSync, readFileSync, statSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, copyFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { DEMO_CONFIG } from "./t3/fixtures.ts";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -20,16 +22,83 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 // 0.18.0.14 (2026-12-20): native T3 conversation rewind for Edit & resend / Delete from here (panel.js 1,269,240 B, XPI 403,562 B).
 // 0.18.0.15 (2026-12-20): Notebook Margin vault echo + za-note Review proposal bridge (panel.js 1,296,038 B, XPI 412,615 B).
 // 0.18.0.16 (2026-12-21): local session-deduplicated paper context cache + configurable runtimeMode (panel.js 1,311,999 B, XPI 417,450 B).
-const BUDGET = { "plugin.js": 12_000, "panel.js": 1_318_000, "zotero-agent.xpi": 422_000 };
+// 0.18.0.17 (2026-12-21): generic default build (no T3 bridge/config: plugin.js 10,610 B, panel.js 1,280,757 B, XPI 414,779 B); shared reading + safe ACP continuity in T3 build (plugin.js 11,652 B, panel.js 1,307,080 B, XPI 423,384 B).
+// 0.18.0.18 ships the generic bridge, discovery and provider switcher in every panel.
+const BUDGET = { "plugin.js": 12_000, "panel.js": 1_380_000, "zotero-agent.xpi": 440_000 };
 
-test("bundles stay within their size budget", () => {
-  execFileSync("node", [join(root, "scripts", "build.mjs")], {
-    cwd: root,
-    stdio: "pipe",
-    env: { ...process.env, ZMC_T3_ALLOW_DEMO: "1" },
-  });
+function buildWith(extra: Record<string, string>, cwd = root) {
+  const env = { ...process.env };
+  for (const k of Object.keys(env)) if (k.startsWith("ZMC_T3_")) delete env[k];
+  execFileSync("npm", ["run", "build"], { cwd, stdio: "pipe", env: { ...env, ...extra } });
+}
+
+function bundles(cwd = root) {
+  const dir = join(cwd, "dist");
+  const xpi = join(dir, "zotero-agent.xpi");
+  return {
+    startup: readFileSync(join(dir, "addon/plugin.js"), "utf8"),
+    panel: readFileSync(join(dir, "addon/panel.js"), "utf8"),
+    archive: execFileSync("unzip", ["-p", xpi], { maxBuffer: 8_000_000 }).toString("utf8"),
+  };
+}
+
+function checkBudget() {
   for (const [file, max] of Object.entries(BUDGET)) {
     const size = statSync(join(root, "dist", file.endsWith(".xpi") ? "" : "addon", file)).size;
     assert.ok(size <= max, `${file} is ${size} bytes, budget ${max}`);
   }
+}
+
+function checkUniversal(cwd = root, canaries: string[] = []) {
+  const { startup, panel, archive } = bundles(cwd);
+  assert.doesNotMatch(startup, /orchestration[.:]|websocket-ticket|bridge-[a-z0-9]|--discover|server-runtime\.json|t3-papers\.json/i);
+  assert.match(panel, /orchestration\.launchThread/);
+  assert.match(panel, /--discover/);
+  const forbidden = ["/Users/", "zotero-t3-demo", DEMO_CONFIG.projectId, DEMO_CONFIG.environmentId, ...canaries];
+  const path = join(root, "t3.local.json");
+  if (existsSync(path)) {
+    const raw = readFileSync(path, "utf8");
+    // Malformed local config must not prevent a release build either.
+    for (const match of raw.matchAll(/"(\/[^"]+|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})"/gi))
+      forbidden.push(match[1]!);
+  }
+  for (const [name, contents] of Object.entries({ startup, panel, archive }))
+    for (const value of forbidden) assert(!contents.includes(value), `Private configuration in ${name}`);
+}
+
+test("isolated Trial requires a valid binding and forces its own profile, mode and CLI", () => {
+  assert.throws(() => buildWith({ ZMC_T3_PROFILE: "trial", ZMC_T3_CONFIG: join(root, "missing-config") }));
+  buildWith({ ZMC_T3_PROFILE: "trial", ZMC_T3_ALLOW_DEMO: "1" });
+  checkBudget();
+  const { startup, panel } = bundles();
+  assert.doesNotMatch(startup, /zotero-t3-demo|orchestration\./);
+  for (const value of [DEMO_CONFIG.projectId, DEMO_CONFIG.environmentId, "Zotero Agent Trial/profile", "23217", ".venv/bin/zotero-cli"])
+    assert(panel.includes(value));
+  assert(!panel.includes("demo.default"));
+});
+
+test("universal build ignores both a local canary and an explicit config file", t => {
+  const cwd = mkdtempSync(join(tmpdir(), "zotero-budget-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  mkdirSync(join(cwd, "scripts"));
+  copyFileSync(join(root, "scripts/build.mjs"), join(cwd, "scripts/build.mjs"));
+  for (const name of ["src", "node_modules", "package.json", "addon.json", "bootstrap.js", "prefpane.xhtml", "prefpane.js", "assets", "LICENSE"])
+    symlinkSync(join(root, name), join(cwd, name));
+  const canary = { ...DEMO_CONFIG, home: "/private/release-canary", projectId: crypto.randomUUID(), environmentId: crypto.randomUUID() };
+  const local = join(cwd, "t3.local.json");
+  writeFileSync(local, JSON.stringify(canary));
+  const forbidden = [canary.home, canary.projectId, canary.environmentId];
+  buildWith({}, cwd);
+  checkUniversal(cwd, forbidden);
+  writeFileSync(local, "{invalid");
+  buildWith({ ZMC_T3_CONFIG: local }, cwd);
+  checkUniversal(cwd, forbidden);
+  assert.throws(() => buildWith({ ZMC_T3_PROFILE: "trial", ZMC_T3_CONFIG: local }, cwd));
+});
+
+// Leave dist/ holding the universal release.
+test("universal release meets startup, panel, XPI and privacy budgets", () => {
+  buildWith({});
+  checkBudget();
+  checkUniversal();
 });

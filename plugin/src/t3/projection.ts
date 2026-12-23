@@ -5,7 +5,7 @@ import type { RequestCard, Decision, Attribution, RowMeta, Sync, Target } from "
 import { margins, stripMarksBlock, type MarginRow } from "./marks.ts";
 import { stripNoteBlock } from "./note-proposal.ts";
 import type { Origin, Paper, Pending, Sent } from "./papers.ts";
-import { PIN, type Attachment, type Args } from "./wire.ts";
+import { type T3RuntimeConfig, type Attachment, type Args } from "./wire.ts";
 
 interface Item {
   id: string;
@@ -118,19 +118,19 @@ export interface Page {
   nextCursor: string | null;
   hasMoreHistory: boolean;
 }
-export const rowKey = (threadId: string, r: Row) =>
-  JSON.stringify([PIN.environmentId, threadId, r.sourceThreadId, r.sourceItemId]);
+export const rowKey = (config: Pick<T3RuntimeConfig, "environmentId">, threadId: string, r: Row) =>
+  JSON.stringify([config.environmentId, threadId, r.sourceThreadId, r.sourceItemId]);
 function ordered(rows: Row[]) {
   return [...rows].sort((a, b) => a.position - b.position);
 }
-export function visible(s: Snapshot, pages: readonly Page[]) {
+export function visible(s: Snapshot, pages: readonly Page[], config: Pick<T3RuntimeConfig, "environmentId"> = { environmentId: "" }) {
   const rows = new Map<string, Row>();
   // Do not sort across windows. Positions start over on every page.
   for (const window of [...pages]
     .reverse()
     .map((p) => p.items)
     .concat([s.projection.visibleTurnItems])) {
-    for (const r of ordered(window)) rows.set(rowKey(s.projection.thread.id, r), r);
+    for (const r of ordered(window)) rows.set(rowKey(config, s.projection.thread.id, r), r);
   }
   return rows;
 }
@@ -403,6 +403,7 @@ export function rewindTarget(p: Projection, messageId: string): RewindTarget | n
 }
 
 export function project(
+  config: T3RuntimeConfig,
   snapshot: Snapshot | null,
   pages: readonly Page[],
   paper: Paper,
@@ -434,7 +435,7 @@ export function project(
   const shownHandoffs = new Set<string>();
   const seen = new Set<string>(),
     pending = paper.pending;
-  const visibleRows = snapshot && p ? [...visible(snapshot, pages)] : [];
+  const visibleRows = snapshot && p ? [...visible(snapshot, pages, config)] : [];
   const isLocalMsg = (mid: string | undefined) => !!mid && (mid in paper.sent || pending?.messageId === mid);
   const zoteroRuns = new Set<string>();
   const runsWithAssistant = new Set<string>();
@@ -585,7 +586,7 @@ export function project(
     const id = pending.messageId;
     events.push({ t: "user", id, text: pendingText(pending), chips: summaries(pending, []) });
     meta.set(id, {
-      key: JSON.stringify([PIN.environmentId, pending.threadId, pending.threadId, id]),
+      key: JSON.stringify([config.environmentId, pending.threadId, pending.threadId, id]),
       messageId: id,
       origin: "zotero",
       anchorIds: pending.anchorIds ?? [],

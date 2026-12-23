@@ -1,4 +1,4 @@
-import type { ContextChip, Proc, Spawner, ZoteroRef } from "../types.ts";
+import type { T3DiscoveryResult, ContextChip, Proc, Spawner, ZoteroRef } from "../types.ts";
 import type {
   Answer,
   AttachmentImage,
@@ -20,11 +20,8 @@ import {
   sameTarget,
   type Attachment,
   type MessageContext,
-  DATA,
-  HOME,
-  NODE_PATH,
-  PIN,
-  RUNTIME_MODE,
+  type T3RuntimeConfig,
+  validateBridgeConfig, check, absolutePath, projectSummary, uuid, fault, MAX_LINE,
   encode,
   formatVisibleQuotes,
   offline,
@@ -54,8 +51,51 @@ import { appendDelta, claims, confirmed, imageSlots, pendingText, project, rewin
 
 declare const __T3_BRIDGE_SOURCE__: string;
 declare const __T3_BRIDGE_HASH__: string;
-export const NODE = NODE_PATH;
-export const ENV = { HOME, PATH: "/usr/bin:/bin", LANG: "en_US.UTF-8" };
+export const bridgeEnv = (home: string) => ({ HOME: absolutePath(home), PATH: "/usr/bin:/bin", LANG: "en_US.UTF-8" });
+
+async function spawnBridge(spawner: Spawner, files: Pick<Files, "atomic" | "read">, node: string, home: string, base: string, ...args: string[]) {
+  const path = absolutePath(base) + "/t3-bridge/bridge-" + __T3_BRIDGE_HASH__ + ".cjs";
+  await files.atomic(path, __T3_BRIDGE_SOURCE__);
+  if ((await files.read(path)) !== __T3_BRIDGE_SOURCE__) throw offline();
+  return spawner.spawn(absolutePath(node), [path, ...args], { cwd: base, env: bridgeEnv(home) }).catch(() => { throw offline(); });
+}
+
+export async function discoverT3(spawner: Spawner, files: Pick<Files, "atomic" | "read">,
+  { nodePath, home, t3Bin, baseDataDir }: Pick<T3RuntimeConfig, "nodePath" | "home" | "t3Bin"> & { baseDataDir: string },
+): Promise<T3DiscoveryResult> {
+  absolutePath(t3Bin);
+  const child = await spawnBridge(spawner, files, nodePath, home, baseDataDir, "--discover").catch(() => { throw offline(); });
+  child.onStderr(() => {});
+  return new Promise((resolve, reject) => {
+    // Killing a timed-out discovery may leave its read-only lease until it expires after 5 minutes.
+    const timer = setTimeout(() => { reject(offline()); void child.kill(); }, 55000);
+    child.onStdoutLine(line => {
+      clearTimeout(timer);
+      try {
+        check(line.length < MAX_LINE);
+        const response = JSON.parse(line);
+        check(response?.v === 1);
+        if (response.ok === false) {
+          const code = response.error?.code;
+          check(["invalid", "unsupported", "offline", "missing", "conflict", "too_large"].includes(code));
+          return reject(fault(code, "Could not discover T3 projects"));
+        }
+        const result = response.result;
+        check(response.ok === true && Array.isArray(result?.projects) && /^0\.1\.\d+$/.test(result.serverVersion));
+        resolve({ environmentId: uuid(result.environmentId), serverVersion: result.serverVersion, projects: result.projects.map(projectSummary) });
+      } catch { reject(fault("invalid", "Invalid discovery response")); void child.kill(); }
+    });
+    // Gecko may observe exit before the last pipe read.
+    void child.exited.then(async () => {
+      await (child as Proc & { drained?: Promise<unknown> }).drained;
+      clearTimeout(timer);
+      reject(offline());
+    });
+    try { child.write(JSON.stringify({ v: 1, op: "discover", home, t3Bin }) + "\n"); }
+    catch { clearTimeout(timer); void child.kill(); reject(offline()); }
+  });
+}
+
 export interface Transport {
   inlineMessageContext?: boolean;
   call(op: Op, args?: Args, stream?: (event: Stream) => void): Promise<any>;
@@ -74,17 +114,13 @@ export class Bridge implements Transport {
   private streams = new Map<string, (event: Stream) => void>();
   private spawn: () => Promise<Proc>;
   onLink?: (link: Link) => void;
-  constructor(spawner: Spawner, files: Files, validate: () => Promise<void>) {
+  private hello: Args;
+  constructor(config: T3RuntimeConfig, spawner: Spawner, files: Pick<Files, "atomic" | "read">, validate: () => Promise<void>) {
+    this.hello = { ...validateBridgeConfig(config) };
     this.spawn = async () => {
       await validate();
-      const path = DATA + "/t3-bridge/bridge-" + __T3_BRIDGE_HASH__ + ".cjs";
-      await files.atomic(path, __T3_BRIDGE_SOURCE__);
-      if ((await files.read(path)) !== __T3_BRIDGE_SOURCE__) throw offline();
-      try {
-        return await spawner.spawn(NODE, [path], { cwd: DATA, env: { ...ENV } });
-      } catch {
-        throw offline();
-      }
+      if (this.closed) throw offline();
+      return spawnBridge(spawner, files, config.nodePath, config.home, config.storageDir);
     };
   }
   private failed(p: Proc) {
@@ -125,8 +161,13 @@ export class Bridge implements Transport {
       }
     });
     void p.exited.then(() => this.failed(p));
+    if (this.closed) {
+      this.failed(p);
+      await p.kill();
+      throw offline();
+    }
     try {
-      const hello = (await this.write(p, "hello", PIN)) as { inlineMessageContext?: boolean };
+      const hello = (await this.write(p, "hello", this.hello)) as { inlineMessageContext?: boolean };
       this.inlineMessageContext = hello.inlineMessageContext === true;
       return p;
     } catch (e) {
@@ -174,7 +215,7 @@ export class Bridge implements Transport {
   }
   async close() {
     this.closed = true;
-    await this.starting?.catch(() => {});
+    if (!this.proc) await this.starting?.catch(() => {});
     const p = this.proc;
     if (p) {
       try {
@@ -290,7 +331,9 @@ class Controller {
   private syncTimeout?: ReturnType<typeof setTimeout>;
   leases = 0;
 
-  constructor(origin: Origin, paper: Paper, host: Host, remote: Transport, store: Papers, changed: () => void) {
+  private config: T3RuntimeConfig;
+  constructor(config: T3RuntimeConfig, origin: Origin, paper: Paper, host: Host, remote: Transport, store: Papers, changed: () => void) {
+    this.config = config;
     this.origin = origin;
     this.lastOrigin = origin;
     this.paper = paper;
@@ -335,7 +378,7 @@ class Controller {
       old.canRewind === canRewind
     )
       return old.value;
-    const value = project(base, pages, paper, sending, this.origin, canRewind);
+    const value = project(this.config, base, pages, paper, sending, this.origin, canRewind);
     this.cached = { base, pages, pending, sent, sending, canRewind, value };
     return value;
   }
@@ -372,6 +415,7 @@ class Controller {
                     : undefined);
     return {
       ...state,
+      configuredRuntimeMode: this.config.runtimeMode,
       paperKey: this.origin.key,
       paperTitle: this.origin.title,
       threadId,
@@ -564,7 +608,7 @@ class Controller {
     });
     if (gen !== this.generation || this.closed) throw offline();
     const thread = s.projection.thread;
-    if (thread.id !== threadId || thread.projectId !== PIN.projectId || thread.deletedAt)
+    if (thread.id !== threadId || thread.projectId !== this.config.projectId || thread.deletedAt)
       throw error("conflict", "Check T3 thread binding");
     if (!replace && this.base && s.snapshotSequence < this.base.snapshotSequence) return;
     if (!!s.historyCursor !== s.hasMoreHistory) throw error("conflict", "Invalid T3 history cursor");
@@ -1010,11 +1054,11 @@ class Controller {
         : {
             commandId,
             threadId,
-            projectId: PIN.projectId,
+            projectId: this.config.projectId,
             title: origin.title.slice(0, 160),
             generateTitle: false,
             initialMessage: message,
-            runtimeMode: RUNTIME_MODE,
+            runtimeMode: this.config.runtimeMode,
             interactionMode: "default",
             workspaceStrategy: { type: "root" },
             modelSelection: v.selected,
@@ -1642,6 +1686,7 @@ class Controller {
 type Reveal = { paperKey: PaperKey; anchorId: string };
 type AttachFigure = { paperKey: PaperKey; chip: ContextChip };
 export function readingPort(
+  config: T3RuntimeConfig,
   host: Host,
   store: Papers,
   remote: Transport,
@@ -1693,7 +1738,7 @@ export function readingPort(
       if (closed) throw stale();
       let c = controllers.get(origin.key);
       if (!c) {
-        c = new Controller(origin, p, host, remote, store, changed);
+        c = new Controller(config, origin, p, host, remote, store, changed);
         controllers.set(origin.key, c);
         c.start();
       } else if (!c.leases) c.start();

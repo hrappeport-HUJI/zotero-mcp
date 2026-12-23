@@ -144,7 +144,20 @@ export class T3FiguresPopover {
     this.button.setAttribute("aria-expanded", "true");
     this.el.hidden = false;
     if (!this.el.parentNode) this.host.appendChild(this.el);
-    await this.load();
+    // Focus goes into the popover at once (its first paint is synchronous), and again onto the first figure once listed.
+    const loading = this.load();
+    this.focusInside();
+    await loading;
+    this.focusInside();
+  }
+
+  /** Keyboard focus into the open popover: the first figure that can be attached, else its first button. */
+  private focusInside(): void {
+    if (!this.open) return;
+    const buttons = Array.from(this.el.querySelectorAll("button")) as HTMLButtonElement[];
+    const usable = buttons.filter((b) => !b.disabled && !b.hidden);
+    const target = usable.find((b) => b.classList.contains("fig-card__main")) ?? usable[0];
+    target?.focus?.();
   }
 
   private async load(): Promise<void> {

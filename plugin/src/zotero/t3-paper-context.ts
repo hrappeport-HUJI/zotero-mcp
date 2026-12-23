@@ -5,7 +5,8 @@
 import type { ContextChip } from "../types.ts";
 import type { Intent } from "../t3/contracts.ts";
 import type { Origin } from "../t3/papers.ts";
-import { WAIT_MS, aboutText, evictions, fileName, within, type PaperFacts } from "./paper.ts";
+import { WAIT_MS, aboutText, cleanLabel, evictions, fileName, formatLabelSummary, markPagesWithLabels, pageMarker, pageTag, within, type PaperFacts } from "./paper.ts";
+export { inferPageLabels, formatLabelSummary, pageTag, markPagesWithLabels } from "./paper.ts";
 import { viewStats } from "./context.ts";
 
 export const WINDOW_MAX_BYTES = 12_000;
@@ -18,7 +19,6 @@ const PAPER_FILE = /^([A-Z0-9]{8})(-[a-z0-9-]+)?\.txt$/;
 const AUTHORS_MAX = 8;
 
 const squash = (s: string) => s.replace(/\s+/g, " ").trim();
-const cleanLabel = (s: string) => squash(s).replace(/[\[\]|()]/g, "");
 
 export interface PaperSessionState {
   readonly metaSent: boolean;
@@ -94,61 +94,6 @@ function safeSliceUtf8(text: string, maxBytes: number, fromEnd = false, encoder 
     else lo = mid + 1;
   }
   return text.slice(lo).replace(/^[\uDC00-\uDFFF]/, "");
-}
-
-export function inferPageLabels(
-  pageCount: number,
-  readerLabels?: readonly (string | null | undefined)[],
-  hint?: { readonly pageIndex: number; readonly pageLabel?: string | null },
-): string[] {
-  if (pageCount <= 0) return [];
-  const hasReader = !!readerLabels?.length && readerLabels.some((l) => typeof l === "string" && cleanLabel(l).length > 0);
-  if (hasReader) {
-    return Array.from({ length: pageCount }, (_, i) => {
-      const raw = readerLabels![i];
-      const cleaned = typeof raw === "string" ? cleanLabel(raw) : "";
-      return cleaned || String(i + 1);
-    });
-  }
-  const hintLabel = typeof hint?.pageLabel === "string" ? cleanLabel(hint.pageLabel) : "";
-  if (hint && Number.isInteger(hint.pageIndex) && hint.pageIndex >= 0 && hint.pageIndex < pageCount && hintLabel) {
-    if (/^\d+$/.test(hintLabel)) {
-      const base = Number(hintLabel) - hint.pageIndex;
-      if (base >= 1) return Array.from({ length: pageCount }, (_, i) => String(base + i));
-    }
-    return Array.from({ length: pageCount }, (_, i) => (i === hint.pageIndex ? hintLabel : String(i + 1)));
-  }
-  return Array.from({ length: pageCount }, (_, i) => String(i + 1));
-}
-
-export function formatLabelSummary(labels: readonly string[]): string {
-  if (!labels.length || !labels.some((l, i) => l !== String(i + 1))) return "";
-  if (labels.length === 1) return `label ${labels[0]} ↔ p.1`;
-  return `labels ${labels[0]}–${labels.at(-1)} ↔ p.1–${labels.length}`;
-}
-
-function pageMarker(index: number, label?: string): string {
-  const cleaned = label ? cleanLabel(label) : "";
-  return cleaned && cleaned !== String(index + 1) ? `[p.${index + 1} | label ${cleaned}]` : `[p.${index + 1}]`;
-}
-
-export function pageTag(index: number, label?: string): string {
-  const cleaned = label ? cleanLabel(label) : "";
-  return cleaned && cleaned !== String(index + 1) ? `p.${index + 1} (label ${cleaned})` : `p.${index + 1}`;
-}
-
-export function markPagesWithLabels(
-  rawText: string,
-  labels?: readonly string[],
-): { pages: string[]; body: string; pageCount: number; labels: string[]; labelSummary: string } {
-  const pages = rawText.split("\f");
-  if (pages.length > 1 && !pages.at(-1)!.trim()) pages.pop();
-  if (!pages.some((p) => p.trim())) return { pages: [], body: "", pageCount: 0, labels: [], labelSummary: "" };
-  const resolvedLabels = inferPageLabels(pages.length, labels);
-  const body = pages
-    .map((p, i) => `${pageMarker(i, resolvedLabels[i])}\n\n${p.trim() || "(no text on this page: a scan or a picture)"}`)
-    .join("\n\n");
-  return { pages, body, pageCount: pages.length, labels: resolvedLabels, labelSummary: formatLabelSummary(resolvedLabels) };
 }
 
 export function headerLine(o: {
@@ -463,12 +408,7 @@ export function createPaperContextService(dataDir: string): PaperContextService 
     if (cached) return cached;
     if (!(await ensureDir())) return null;
     const r = await Zotero.PDFWorker.getFullText(att.id, null, true);
-    const rawText = String(r?.text ?? "");
-    const rawPages = rawText.split("\f");
-    if (rawPages.length > 1 && !rawPages.at(-1)!.trim()) rawPages.pop();
-    if (!rawPages.some((p) => p.trim())) return null;
-    const inferredLabels = inferPageLabels(rawPages.length, undefined, labelHint);
-    const marked = markPagesWithLabels(rawText, inferredLabels);
+    const marked = markPagesWithLabels(String(r?.text ?? ""), undefined, labelHint);
     if (!marked.pageCount) return null;
     const path = PathUtils.join(dir, targetFileName(att, item));
     const tmpPath = `${path}.tmp`;

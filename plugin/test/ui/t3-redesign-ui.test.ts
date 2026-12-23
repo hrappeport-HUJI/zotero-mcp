@@ -1419,7 +1419,7 @@ test("Stage 2B: Auto toggle defaults Off, ignores live selection/annotation/area
   await flush();
   autoBtn.click();
   await flush();
-  assert.deepEqual(ctx.calls.setSettings, [{ t3AutoAttach: true }]);
+  assert.deepEqual(ctx.calls.setSettings, [{ autoAttach: true, t3AutoAttach: true }]);
   assert.equal(autoBtn.getAttribute("aria-pressed"), "true");
   assert.equal(autoBtn.title, "Auto-attach PDF selections & highlights: On");
   assert.equal(strip.hidden, false, "live chips appear immediately when Auto is toggled On");
@@ -1430,7 +1430,7 @@ test("Stage 2B: Auto toggle defaults Off, ignores live selection/annotation/area
   // Toggle back Off -> live chips hide again
   autoBtn.click();
   await flush();
-  assert.deepEqual(ctx.calls.setSettings, [{ t3AutoAttach: true }, { t3AutoAttach: false }]);
+  assert.deepEqual(ctx.calls.setSettings, [{ autoAttach: true, t3AutoAttach: true }, { autoAttach: false, t3AutoAttach: false }]);
   assert.equal(autoBtn.getAttribute("aria-pressed"), "false");
   assert.equal(strip.hidden, true);
 });
@@ -2004,4 +2004,31 @@ test("0.18.0.14: Delete confirmation calls rewind(id, 'delete') without altering
   await flush();
   assert.deepEqual(ctx.calls.rewind, [{ messageId: "u1", mode: "delete" }]);
   assert.equal(ctx.root.querySelector(".cin")!.value, "keep me");
+});
+
+test("Stage 3: typing saves only explicit attachments in the T3 draft, so Auto off leaves no live selection behind", async () => {
+  const reader: ContextChip = {
+    id: "r-bell", kind: "reader", label: "Bell 2024 · p.4", auto: true, pinned: false,
+    ref: { libraryID: 1, itemKey: "BELL24", attachmentKey: "PDF00001", pageIndex: 3, pageLabel: "4" },
+  };
+  const liveSel: ContextChip = {
+    id: "sel-live", kind: "selection", label: "Selection", text: "live selected text", auto: true, pinned: false,
+    ref: { libraryID: 1, itemKey: "BELL24", attachmentKey: "PDF00001", pageIndex: 3, pageLabel: "4" },
+  };
+  const ctx = await mountQuiet(makeView(), { chips: [reader, liveSel], t3AutoAttach: true });
+  const strip = ctx.root.querySelector(".cstrip")!;
+  assert.match(strip.textContent, /live selected text/, "Auto on: the live selection is shown");
+  const input = ctx.root.querySelector(".cin")!;
+  input.value = "What does this mean?";
+  input.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+  const saved = ctx.calls.draft.at(-1)!;
+  assert.equal(saved.text, "What does this mean?");
+  assert.deepEqual(saved.chips.map((c) => c.id), ["r-bell"], "the live selection is not written into the draft");
+
+  ctx.root.querySelector(".cauto")!.click();
+  await flush();
+  assert.doesNotMatch(strip.textContent, /live selected text/, "Auto off: the live selection is gone, nothing stranded");
+  input.value = "What does this mean? And why?";
+  input.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+  assert.ok(!ctx.calls.draft.at(-1)!.chips.some((c) => c.id === "sel-live"));
 });

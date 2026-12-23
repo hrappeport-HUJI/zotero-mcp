@@ -1,9 +1,9 @@
 // Entry point: bootstrap.js loads the bundle and calls createPlugin().
 import { injectPanel, type Injected } from "./inject.ts";
 import type { Panel } from "./panel.ts";
-import { prefs } from "./settings.ts";
+import { PREFIX, prefs } from "./settings.ts";
 import { maybeRunTestScript } from "./testrunner.ts";
-import { PIN } from "../t3/wire.ts";
+declare const __T3_PROFILE__: "main" | "trial";
 import { startupWord } from "../locales/languages.ts";
 
 interface InitArgs { id: string; version: string; rootURI: string }
@@ -17,7 +17,9 @@ class ChatPlugin {
   /** Milliseconds spent reading plugin.js, in startup (of it, registering the Settings pane), and in loading panel.js for the panel or the pane: the budget tests' numbers. */
   readonly timing = { loadMs: 0, startupMs: 0, paneRegisterMs: 0, panelLoadMs: null as number | null, paneLoadMs: null as number | null };
   private panelModule: any = null;
-  private discussions = false;
+  private reading = false;
+  private discussions = "";
+  private prefObserver?: number;
   private stopped = false;
   /** The reader's Translate (panel.js createTranslate), made on its first press. */
   private translate: ReturnType<typeof import("./panel.ts").createTranslate> | null = null;
@@ -31,33 +33,52 @@ class ChatPlugin {
     for (const win of Zotero.getMainWindows()) this.onMainWindowLoad(win);
     const t1 = Components.utils.now();
     this.registerPane();
+    this.prefObserver = Zotero.Prefs?.registerObserver?.(PREFIX + "settings", () =>
+      this.scheduleDiscussions(Zotero.getMainWindow()), true);
     this.timing.paneRegisterMs = Components.utils.now() - t1;
     Zotero.Reader.registerEventListener("renderTextSelectionPopup", this.onSelectionPopup, this.init.id); // Zotero drops it at shutdown
+    Zotero.Reader.registerEventListener("renderToolbar", () => this.scheduleReading(Zotero.getMainWindow()), this.init.id);
     this.timing.startupMs = Date.now() - t0;
     const first = Zotero.getMainWindow();
     // The harness hook (loads the script named by ZMC_TEST_SCRIPT) exists in dev builds only: the released plugin has no such door.
     if (__TEST_HOOKS__ && first) await maybeRunTestScript(this, first);
   }
 
-  // Warm the synchronous Reader command on idle. A failed Trial check can retry
-  // on the next panel open or Reader interaction without adding a second menu.
+  // Only an enabled T3 profile needs its discussion menu before a reader opens.
   private scheduleDiscussions(win: any) {
-    if (!win || this.discussions || this.stopped || Zotero.Profile.dir !== PIN.profileDir || Number(Zotero.Prefs.get("httpServer.port") ?? (PIN.profile === "main" ? 23119 : 0)) !== PIN.port) return;
-    this.discussions = true;
+    this.scheduleMenus(win, false);
+  }
+
+  private scheduleReading(win: any) {
+    this.scheduleMenus(win, true);
+  }
+
+  // Share one idle callback on a reader interaction, including a retry after failed T3 validation.
+  private scheduleMenus(win: any, reader: boolean) {
+    if (!win || this.stopped) return;
+    const warm = reader && !this.reading;
+    const t3 = prefs.json<{ t3?: { enabled?: boolean; environmentId?: string; projectId?: string } }>("settings", {})?.t3;
+    const key = __T3_PROFILE__ === "trial" ? "trial" : t3?.enabled === true ? t3.environmentId + "/" + t3.projectId : "";
+    const discuss = key && key !== this.discussions;
+    if (!key) this.discussions = "";
+    if (!warm && !discuss) return;
+    if (warm) this.reading = true;
+    if (discuss) this.discussions = key;
     win.requestIdleCallback(async () => {
       if (this.stopped) return;
-      try {
-        await this.module().registerDiscussions(this.init.id, (owner: any) => {
-          (this.windows.get(owner) ?? this.windows.get(Zotero.getMainWindow()))?.show();
-        }, () => !this.stopped);
-      } catch (e) {
-        this.discussions = false;
-        Zotero.logError(e);
+      const show = (owner: any) => (this.windows.get(owner) ?? this.windows.get(Zotero.getMainWindow()))?.show();
+      if (warm) {
+        try { this.module().registerReading?.(this.init.id, show, () => !this.stopped); }
+        catch (e) { this.reading = false; Zotero.logError(e); }
+      }
+      if (discuss && key === this.discussions) {
+        try { await this.module().registerDiscussions(this.init.id, show, () => !this.stopped); }
+        catch (e) { this.discussions = ""; Zotero.logError(e); }
       }
     });
   }
 
-  /** panel.js is a second bundle, read on first use (the panel, or Translate) so that Zotero's startup pays only for the container and button. */
+  /** panel.js is a second bundle, read on idle or first use so that Zotero's startup pays only for the container and button. */
   private module(): any {
     if (!this.panelModule) {
       const t0 = Date.now();
@@ -70,7 +91,7 @@ class ChatPlugin {
   }
 
   private loadPanel(win: any, shadow: ShadowRoot): Panel {
-    this.scheduleDiscussions(win);
+    this.scheduleReading(win);
     return this.module().createPanel({ id: this.init.id, version: this.init.version, win, dataDir: PathUtils.join(Zotero.Profile.dir, "zotero-chat"), shadow });
   }
 
@@ -116,12 +137,12 @@ class ChatPlugin {
    * popup renders, so a change applies to the next selection). The translation appears in this popup, under the button.
    *
    * A selection is far more often a highlight than a translation, and the translator's session is an agent process
-   * (hundreds of MB, kept five minutes). So until Translate has been pressed once on this profile, nothing loads before
+   * (hundreds of MB, kept five minutes). So until Translate has been pressed once on this profile, the translator waits until
    * the pointer or the focus reaches the button; after that the session is started as soon as the popup has painted,
    * the press being a second away.
    */
   private onSelectionPopup = (event: any): void => {
-    this.scheduleDiscussions(Zotero.getMainWindow());
+    this.scheduleReading(Zotero.getMainWindow());
     const s = prefs.json<{ translate?: boolean; uiLanguage?: string; backend?: string }>("settings", {});
     if (!event.params?.annotation?.text?.trim() || s.translate === false || s.backend === "custom") return;
     const box = event.doc.createElement("div");
@@ -174,9 +195,11 @@ class ChatPlugin {
 
   async shutdown(): Promise<void> {
     this.stopped = true;
+    if (this.prefObserver !== undefined) Zotero.Prefs.unregisterObserver(this.prefObserver);
     Services.obs.removeObserver(this.paneObserver, PANE_TOPIC); // Zotero drops the pane itself when a plugin shuts down
     for (const win of [...this.windows.keys()]) this.onMainWindowUnload(win);
     this.translate?.dispose();
+    await this.panelModule?.waitForReadingClose?.();
     await this.panelModule?.waitForTrialClose();
   }
 }

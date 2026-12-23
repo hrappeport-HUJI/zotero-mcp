@@ -1,12 +1,13 @@
+import { PIN, DATA, CLI } from "./fixtures.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { paperContext, CLI } from "../../src/zotero/t3-host.ts";
+import { paperContext } from "../../src/zotero/t3-host.ts";
 import { readingPort, type Transport } from "../../src/t3/client.ts";
 import type { Target, ReadingView } from "../../src/t3/contracts.ts";
 import { Papers, type Files } from "../../src/t3/papers.ts";
 import type { Snapshot } from "../../src/t3/projection.ts";
-import { DATA, PIN, fault, offline, type Args, type Op, type Attachment, type Stream } from "../../src/t3/wire.ts";
+import { fault, offline, type Args, type Op, type Attachment, type Stream } from "../../src/t3/wire.ts";
 
 const key = "1:CM6LVVL5",
   second = "1:JJ4IWYH8",
@@ -53,7 +54,7 @@ class Memory implements Files {
 }
 test("one queue across papers, 500 ms draft debounce, no ACP storage", async () => {
   const io = new Memory(),
-    store = new Papers(io);
+    store = new Papers(io, PIN);
   await Promise.all([
     store.change(key, (p) => ({ ...p, draft: draft(1, "A") })),
     store.change(second, (p) => ({ ...p, draft: draft(1, "B") })),
@@ -65,7 +66,7 @@ test("one queue across papers, 500 ms draft debounce, no ACP storage", async () 
   await delay(450);
   await store.flush();
   assert.equal(io.writes, 3);
-  const restored = new Papers(io);
+  const restored = new Papers(io, PIN);
   assert.equal((await restored.get(key)).draft.text, "newer");
   assert.equal((await restored.get(second)).draft.text, "B");
 });
@@ -73,23 +74,23 @@ test("quarantine invalid JSON and duplicate bindings, preserve unknown versions,
   for (const raw of ["{", JSON.stringify({ ...PIN, version: 1, papers: { bad: {} } })]) {
     const io = new Memory();
     io.data.set(path, raw);
-    await assert.rejects(new Papers(io).get(key), { code: "conflict" });
+    await assert.rejects(new Papers(io, PIN).get(key), { code: "conflict" });
     assert.equal(io.data.get(path + ".corrupt"), raw);
     await assert.rejects(
-      new Papers(io).change(key, (p) => p),
+      new Papers(io, PIN).change(key, (p) => p),
       { code: "conflict" },
     );
     assert.equal(io.writes, 0);
   }
   const io = new Memory(),
-    store = new Papers(io);
+    store = new Papers(io, PIN);
   await store.change(key, (p) => ({ ...p, threadId: PIN.environmentId }));
   await assert.rejects(
     store.change(second, (p) => ({ ...p, threadId: PIN.environmentId })),
     { code: "invalid" },
   );
   io.data.set(path, '{"version":2}');
-  await assert.rejects(new Papers(io).get(key), { code: "unsupported" });
+  await assert.rejects(new Papers(io, PIN).get(key), { code: "unsupported" });
   assert.equal(io.data.get(path), '{"version":2}');
 });
 
@@ -207,7 +208,7 @@ class Server implements Transport {
   }
 }
 const create = (io: Memory, server: Server, crop?: () => Promise<string | undefined>) =>
-  readingPort(
+  readingPort(PIN,
     {
       crop,
       digest: crop && (async () => "verified"),
@@ -216,12 +217,12 @@ const create = (io: Memory, server: Server, crop?: () => Promise<string | undefi
       },
       resolve: (r) => ({ key: r.itemKey === origin.itemKey ? key : second, title: r.itemKey! }),
       prefix: () => "prefix\n",
-      paperContext: (o, i, d, p) => paperContext(o, i, d, undefined, p),
+      paperContext: (o, i, d, p) => paperContext(PIN, o, i, d, undefined, p),
       validate: async () => {},
       uuid: () => crypto.randomUUID(),
       open: () => {},
     },
-    new Papers(io),
+    new Papers(io, PIN),
     server,
   );
 async function until(predicate: () => boolean) {
@@ -282,7 +283,7 @@ test("pre-I/O journal survives failure, restart retries identical IDs and bytes,
   server.fail = "before";
   await assert.rejects(handle.send(intent), { code: "offline" });
   await port.close();
-  const pending = (await new Papers(io).get(key)).pending!;
+  const pending = (await new Papers(io, PIN).get(key)).pending!;
   assert.equal(pending.stage, "uncertain");
   const fresh = create(io, server),
     reopened = await open(fresh);
@@ -294,7 +295,7 @@ test("pre-I/O journal survives failure, restart retries identical IDs and bytes,
   assert.equal(launches.length, 2);
   assert.deepEqual(launches[0], launches[1]);
   assert.equal(reopened.view().events.filter((e) => e.t === "user").length, 1);
-  assert.equal((await new Papers(io).get(key)).pending, null);
+  assert.equal((await new Papers(io, PIN).get(key)).pending, null);
   await fresh.close();
 });
 test("sends stay with their originating paper, late confirmation preserves edits and blocks duplicate clicks", async () => {
@@ -309,7 +310,7 @@ test("sends stay with their originating paper, late confirmation preserves edits
   const send = a.handle.send(intent);
   await assert.rejects(a.handle.send(intent), { code: "busy" });
   await until(() => server.calls.some((c) => c.op === "launch"));
-  assert((await new Papers(io).get(key)).pending);
+  assert((await new Papers(io, PIN).get(key)).pending);
   a.handle.draft(draft(1, "later A"));
   a.handle.release();
   const b = await open(port, { ...origin, itemKey: "JJ4IWYH8" });
@@ -332,7 +333,7 @@ test("rejection can restore a draft, missing bound threads cannot be silently re
   const { handle, view } = await open(port);
   server.fail = "rejected";
   await assert.rejects(handle.send(intent), { code: "conflict" });
-  const id = (await new Papers(io).get(key)).pending!.messageId;
+  const id = (await new Papers(io, PIN).get(key)).pending!.messageId;
   await handle.abandon(id);
   assert.equal(view().draft.text, "question");
   server.fail = null;
@@ -347,7 +348,7 @@ test("rejection can restore a draft, missing bound threads cannot be silently re
 
 test("transient storage failure can be retried on the same registry without quarantine", async () => {
   const io = new Memory(),
-    store = new Papers(io);
+    store = new Papers(io, PIN);
   const read = io.read.bind(io);
   let fail = true;
   io.read = async (p) => {
@@ -492,7 +493,7 @@ test("PNG launch, claim, portable transfer, queue, restore, dismissal and divide
   handle.draft({ revision: 1, text: "figure", chips: [figure] });
   const { threadId, messageId } = await handle.send({ ...intent, draftRevision: 1, chips: [figure] });
   await until(() => view().canSend);
-  const sent = (await new Papers(io).get(key)).sent[messageId]!;
+  const sent = (await new Papers(io, PIN).get(key)).sent[messageId]!;
   assert.equal(sent.attachments?.[0]?.id, "claimed");
   assert.equal(io.blobs.size, 1);
   assert([...io.blobs.keys()][0]!.startsWith(DATA + "/t3-cache/"));
@@ -550,7 +551,7 @@ test("PNG launch, claim, portable transfer, queue, restore, dismissal and divide
   assert(!server.calls.some((c) => c.op === "asset"));
   const receipt = await reopened.handle.send({ ...intent, draftRevision: v.draft.revision, target: alt, chips: v.draft.chips });
   assert.equal(reopened.view().omitted[0]?.state, "restored");
-  const saved = (await new Papers(io).get(key)).handoffs!.H!;
+  const saved = (await new Papers(io, PIN).get(key)).handoffs!.H!;
   assert(saved.dismissed);
   assert.equal(saved.omitted[0]?.restoredByMessageId, receipt.messageId);
   assert.equal(io.blobs.size, 1);
@@ -567,7 +568,7 @@ test("uncertain image delivery keeps bytes and exact pending upload until confir
     server.fail = fail;
     handle.draft({ revision: 1, text: intent.text, chips: [figure] });
     await assert.rejects(handle.send({ ...intent, draftRevision: 1, chips: [figure] }));
-    const q = (await new Papers(io).get(key)).pending!;
+    const q = (await new Papers(io, PIN).get(key)).pending!;
     const file = PIN.pendingDir + "/" + q.files![0];
     assert.equal(io.blobs.get(file), figure.image.data);
     assert(!io.data.get(path)!.includes(figure.image.data));
@@ -578,7 +579,7 @@ test("uncertain image delivery keeps bytes and exact pending upload until confir
     assert(!io.blobs.has(file));
     assert.equal(server.calls.filter((c) => c.op === "upload").length, 1);
     assert.equal(server.calls.filter((c) => c.op === "discard").length, 1);
-    assert.equal((await new Papers(io).get(key)).pending, null);
+    assert.equal((await new Papers(io, PIN).get(key)).pending, null);
     await port.close();
   }
 });
@@ -755,7 +756,7 @@ test("abandon restores image chips that only existed in the send preview", async
   const { handle, view } = await open(port);
   server.fail = "rejected";
   await assert.rejects(handle.send({ ...intent, chips: [figure] }), { code: "conflict" });
-  const id = (await new Papers(io).get(key)).pending!.messageId;
+  const id = (await new Papers(io, PIN).get(key)).pending!.messageId;
   await handle.abandon(id);
   assert.equal(view().draft.chips[0]?.image?.data, figure.image.data);
   assert.equal([...io.blobs.keys()].filter((p) => p.startsWith(PIN.pendingDir)).length, 0);
@@ -766,7 +767,7 @@ test("a cold reattach verifies regenerated area bytes and marks changed crops un
   for (const changed of [true, false]) {
     const io = new Memory(),
       server = new Server(),
-      store = new Papers(io);
+      store = new Papers(io, PIN);
     const mid = crypto.randomUUID();
     const chip = { ...figure, ref: { ...origin, attachmentKey: "WYFP449A", annotationKey: "SPUBCW9A" }, image: undefined };
     const sourceKey = JSON.stringify([mid, 0]);
@@ -794,7 +795,7 @@ test("a cold reattach verifies regenerated area bytes and marks changed crops un
         },
       },
     }));
-    const port = readingPort(
+    const port = readingPort(PIN,
       {
         resolve: () => ({ key, title: "A" }),
         uuid: () => crypto.randomUUID(),
@@ -825,7 +826,7 @@ test("a confirmed message with different attachments unlocks the paper without d
   const { messageId, threadId } = await handle.send({ ...intent, chips: [figure] });
   await until(() => view().canSend);
   assert.equal(view().detail, "Image attachments differ in T3");
-  const saved = await new Papers(io).get(key);
+  const saved = await new Papers(io, PIN).get(key);
   assert.equal(saved.pending, null);
   assert.deepEqual(saved.sent[messageId]!.attachments, []);
   assert(!server.calls.some((c) => c.op === "discard"));
@@ -851,7 +852,7 @@ test("an interrupted upload remains restorable across restart, distinct from rej
   await assert.rejects(handle.send({ ...intent, chips: [figure] }), { message });
   assert.equal(view().blockedReason, message);
   await port.close();
-  const pending = (await new Papers(io).get(key)).pending!;
+  const pending = (await new Papers(io, PIN).get(key)).pending!;
   assert.equal(pending.stage, "uploading");
   const fresh = create(io, server),
     reopened = await open(fresh);
@@ -895,10 +896,10 @@ test("draft PNGs are shared across duplicate chips, text edits and reopen, then 
     await write(path, data);
   };
   const save = async (revision: number, chips: (typeof figure)[]) => {
-    const store = new Papers(io);
+    const store = new Papers(io, PIN);
     store.draft(key, { revision, text: String(revision), chips }, assert.fail);
     await store.flush();
-    const restored = (await new Papers(io).get(key)).draft;
+    const restored = (await new Papers(io, PIN).get(key)).draft;
     assert.equal(restored.text, String(revision));
     assert.deepEqual(
       restored.chips.map((c) => c.image?.data),
@@ -923,7 +924,7 @@ test("legacy revision PNG survives a failed index swap and migrates on the next 
   const chip = { ...figure, image: undefined, storedPNG: true };
   const paper = { threadId: null, pending: null, sent: {}, draft: { revision: 1, text: "old", chips: [chip] } };
   io.data.set(path, JSON.stringify({ version: 1, ...PIN, papers: { [key]: paper } }));
-  const store = new Papers(io);
+  const store = new Papers(io, PIN);
   const initial = (await store.get(key)).draft;
   assert.equal(initial.chips[0]?.image?.data, figure.image.data);
   const save = () => store.change(key, (p) => ({ ...p, draft: { ...initial, revision: 2, text: "new" } }));
@@ -933,12 +934,12 @@ test("legacy revision PNG survives a failed index swap and migrates on the next 
   };
   await assert.rejects(save(), /disk full/);
   assert(io.blobs.has(legacy));
-  assert.deepEqual((await new Papers(io).get(key)).draft, initial);
+  assert.deepEqual((await new Papers(io, PIN).get(key)).draft, initial);
   io.atomic = atomic;
   await save();
   assert(!io.blobs.has(legacy));
   assert.equal(io.blobs.size, 1);
-  const current = (await new Papers(io).get(key)).draft;
+  const current = (await new Papers(io, PIN).get(key)).draft;
   assert.equal(current.text, "new");
   assert.equal(current.chips[0]?.image?.data, figure.image.data);
 });
@@ -952,11 +953,11 @@ test("one paper thread retains area, selection, evidence and corrections on repl
     hash = "v1";
   server.inlineMessageContext = true;
   const start = () =>
-    readingPort(
+    readingPort(PIN,
       {
         resolve: () => ({ key, title: "Attention", attachmentKey: ref.attachmentKey }),
         prefix: () => "prefix\n",
-        paperContext: (o, i, d, p) => paperContext(o, i, d, undefined, p),
+        paperContext: (o, i, d, p) => paperContext(PIN, o, i, d, undefined, p),
         uuid: () => crypto.randomUUID(),
         validate: async () => {},
         open: () => {},
@@ -984,7 +985,7 @@ test("one paper thread retains area, selection, evidence and corrections on repl
           erase: async () => assert.fail(),
         },
       },
-      new Papers(io),
+      new Papers(io, PIN),
       server,
     );
   const port = start();
@@ -1081,7 +1082,7 @@ test("ten accepts and protected Undo batch use no T3 calls, replay performs no n
     flashes = 0,
     filter = false;
   const start = () =>
-    readingPort(
+    readingPort(PIN,
       {
         resolve: () => ({ key, title: "Attention", attachmentKey: "WYFP449A" }),
         prefix: () => "prefix\n",
@@ -1120,7 +1121,7 @@ test("ten accepts and protected Undo batch use no T3 calls, replay performs no n
           },
         },
       },
-      new Papers(io),
+      new Papers(io, PIN),
       server,
     );
   const port = start();
@@ -1167,7 +1168,7 @@ test("ten accepts and protected Undo batch use no T3 calls, replay performs no n
 });
 
 test("Papers rejects unknown anchor states and malformed attachment keys", async () => {
-  const store = new Papers(new Memory());
+  const store = new Papers(new Memory(), PIN);
   for (const [state, attachmentKey] of [
     ["bad", "WYFP449A"],
     ["linked", "short"],
@@ -1185,7 +1186,7 @@ test("Papers rejects unknown anchor states and malformed attachment keys", async
 test("a deleted row stops automatic history lookup at 20 pages and manual paging still works", async () => {
   const { io, server, port, s } = await bound();
   await port.close();
-  await new Papers(io).change(key, (p) => ({
+  await new Papers(io, PIN).change(key, (p) => ({
     ...p,
     anchors: [
       {
@@ -1220,7 +1221,7 @@ test("cold open and stream refresh reconcile interrupted Undos without a native 
   const keys = ["MISSING1", "MATCHED1", "EDITED01", "RETRY001"];
   const marks = keys.map((_, i) => ({ kind: "note", page: i + 1, at: [0, 0] }));
   server.add(threadId, "batch", "```za-marks\n" + JSON.stringify({ v: 1, attachmentKey, marks }) + "\n```", "assistant");
-  await new Papers(io).change(key, (p) => ({
+  await new Papers(io, PIN).change(key, (p) => ({
     ...p,
     agentMarks: Object.fromEntries(
       keys.map((annotationKey, i) => [
@@ -1237,7 +1238,7 @@ test("cold open and stream refresh reconcile interrupted Undos without a native 
     ),
   }));
   let transient = true;
-  const cold = readingPort(
+  const cold = readingPort(PIN,
     {
       resolve: () => ({ key, title: "Paper", attachmentKey }),
       validate: async () => {},
@@ -1258,7 +1259,7 @@ test("cold open and stream refresh reconcile interrupted Undos without a native 
         erase: async () => assert.fail(),
       },
     },
-    new Papers(io),
+    new Papers(io, PIN),
     server,
   );
   const { view } = await open(cold);
@@ -1281,7 +1282,7 @@ test("externally deleted written marks reconcile to undone while transient read 
     { kind: "note", page: 2, at: [0.2, 0.2] },
   ];
   server.add(threadId, "batch-ext", "```za-marks\n" + JSON.stringify({ v: 1, attachmentKey, marks }) + "\n```", "assistant");
-  await new Papers(io).change(key, (p) => ({
+  await new Papers(io, PIN).change(key, (p) => ({
     ...p,
     agentMarks: {
       [JSON.stringify([threadId, "batch-ext", 0])]: {
@@ -1300,7 +1301,7 @@ test("externally deleted written marks reconcile to undone while transient read 
       },
     },
   }));
-  const cold = readingPort(
+  const cold = readingPort(PIN,
     {
       resolve: () => ({ key, title: "Paper", attachmentKey }),
       validate: async () => {},
@@ -1320,7 +1321,7 @@ test("externally deleted written marks reconcile to undone while transient read 
         erase: async () => assert.fail(),
       },
     },
-    new Papers(io),
+    new Papers(io, PIN),
     server,
   );
   const { view } = await open(cold);
@@ -1340,7 +1341,7 @@ test("tracking never journals a guessed correction before history is complete", 
   s.hasMoreHistory = true;
   s.historyCursor = "past";
   server.history.set("past", { items: [], hasMoreHistory: false, nextCursor: null });
-  await new Papers(io).change(key, (p) => ({
+  await new Papers(io, PIN).change(key, (p) => ({
     ...p,
     anchors: [
       {
@@ -1405,7 +1406,7 @@ test("native launch and followup use the exact preview context and keep reader h
     assert(preview.text.includes(JSON.stringify(message.context, null, 2)));
     assert.equal(view().meta.get(messageId)?.sentContext, JSON.stringify(message.context, null, 2));
     assert(view().events.some((e) => e.t === "user" && e.id === messageId && e.text === "question" && e.chips.length === 2));
-    const saved = (await new Papers(io).get(key)).sent[messageId]!;
+    const saved = (await new Papers(io, PIN).get(key)).sent[messageId]!;
     assert.equal(saved.contextJson, JSON.stringify(message.context));
     assert.equal(saved.prefixLength, prefix.length);
   }
@@ -1418,7 +1419,7 @@ test("UTF-8 clipping preserves short quotes, complete code points and the shared
     { ...figure, text: "שלום" },
     { ...figure, text: "圖🙂\n".repeat(12000) },
   ] };
-  const context = paperContext(paper, next, { quote: "א".repeat(30000), readerComment: "短" });
+  const context = paperContext(PIN, paper, next, { quote: "א".repeat(30000), readerComment: "短" });
   const payload = context.records[0]!.payload as any;
   const size = Buffer.byteLength(JSON.stringify(payload));
   assert(size <= 60000 && size > 59985);
@@ -1428,14 +1429,14 @@ test("UTF-8 clipping preserves short quotes, complete code points and the shared
     assert(clipped.endsWith("…"));
     assert.doesNotMatch(clipped, /[\uD800-\uDBFF]…$/);
   }
-  assert.throws(() => paperContext({ ...paper, title: "論".repeat(21000) }, intent), { code: "invalid" });
+  assert.throws(() => paperContext(PIN, { ...paper, title: "論".repeat(21000) }, intent), { code: "invalid" });
 });
 
 test("only the last ten confirmations keep local context per paper, including after reopening with a pending retry", async () => {
   const io = new Memory(), server = new Server();
   server.inlineMessageContext = true;
   const older = crypto.randomUUID();
-  await new Papers(io).change(second, (p) => ({
+  await new Papers(io, PIN).change(second, (p) => ({
     ...p, sent: { [older]: { contextJson: "{}", chips: [], prefixLength: 0 } },
   }));
   const port = create(io, server);
@@ -1454,7 +1455,7 @@ test("only the last ten confirmations keep local context per paper, including af
   assert.deepEqual(Object.keys(saved[key].sent), ids);
   assert.deepEqual(ids.filter((id) => "contextJson" in saved[key].sent[id]), ids.slice(-10));
   assert.equal(saved[key].sent[ids[0]!].runId, "R1");
-  const { pending } = await new Papers(io).get(key);
+  const { pending } = await new Papers(io, PIN).get(key);
   assert(pending?.contextJson);
   assert.equal(pending.prefixLength, "[Paper](t3-context://v1/zotero/z1)\n\n".length);
   assert.deepEqual(JSON.parse(pending.contextJson), pending.payload.context);
@@ -1462,7 +1463,7 @@ test("only the last ten confirmations keep local context per paper, including af
   // An index from before pruning is compacted on the next write, even to another paper.
   saved[key].sent[ids[0]!].contextJson = "{}";
   io.data.set(path, JSON.stringify({ ...JSON.parse(io.data.get(path)!), papers: saved }));
-  const cold = new Papers(io);
+  const cold = new Papers(io, PIN);
   await cold.change(second, (p) => ({ ...p, draft: draft(1, "new") }));
   const persisted = JSON.parse(io.data.get(path)!).papers[key];
   assert(!("contextJson" in persisted.sent[ids[0]!]));
@@ -1470,19 +1471,19 @@ test("only the last ten confirmations keep local context per paper, including af
 });
 
 test("cache names are scoped hashes and eviction keeps the 100 newest images", async () => {
-  const io = new Memory(), store = new Papers(io);
+  const io = new Memory(), store = new Papers(io, PIN);
   const image = { mime: "image/webp" as const, data: "QUJD" };
   for (let i = 0; i <= 100; i++) await store.cacheImage("T", "../" + i, image);
   assert.equal(io.blobs.size, 100);
   assert([...io.blobs.keys()].every((k) => /\/t3-cache\/[a-f0-9]{64}\.webp$/.test(k)));
-  const cold = new Papers(io);
+  const cold = new Papers(io, PIN);
   assert.equal(await cold.cachedImage("T", "../0", image.mime), null);
   assert.equal(await cold.cachedImage("wrong", "../100", image.mime), null);
   assert.deepEqual(await cold.cachedImage("T", "../100", image.mime), image);
 });
 
 test("disk cache evicts the oldest images at 50 MiB, leaving unrelated files untouched", async () => {
-  const io = new Memory(), store = new Papers(io);
+  const io = new Memory(), store = new Papers(io, PIN);
   const other = DATA + "/t3-cache/other.png";
   io.blobs.set(other, "QUJD");
   const list = io.listImages.bind(io);
@@ -1490,7 +1491,7 @@ test("disk cache evicts the oldest images at 50 MiB, leaving unrelated files unt
   const image = { mime: "image/png" as const, data: "QUJD" };
   for (let i = 0; i < 6; i++) await store.cacheImage("T", String(i), image);
   assert(io.blobs.has(other));
-  const cold = new Papers(io);
+  const cold = new Papers(io, PIN);
   assert.equal(await cold.cachedImage("T", "0", image.mime), null);
   for (let i = 1; i < 6; i++) assert.deepEqual(await cold.cachedImage("T", String(i), image.mime), image);
 });
@@ -1501,7 +1502,7 @@ test("a saved PNG crop cannot mask a verified JPEG attachment", async () => {
   const id = crypto.randomUUID();
   const file = { type: "image" as const, name: "photo.jpg", mimeType: "image/jpeg", id: "jpeg", sizeBytes: 3 };
   const anchor = { ...figure, ref: { ...origin, attachmentKey: "WYFP449A" }, rowKeys: [], state: "linked" as const };
-  await new Papers(io).change(key, (p) => ({
+  await new Papers(io, PIN).change(key, (p) => ({
     ...p, anchors: [anchor],
     sent: { ...p.sent, [id]: {
       chips: [{ ...anchor, image: undefined }], prefixLength: 0, attachments: [file], anchorIds: [anchor.id], imageSlots: [0],
@@ -1657,7 +1658,7 @@ test("rewind(edit) recovers text and PNG chip before rollback, waits for rolled_
   await until(() => view().canSend);
   assert.equal(view().draft.text, "First prompt");
   assert.equal(view().events.filter((e) => e.t === "user").length, 0);
-  const saved = await new Papers(io).get(key);
+  const saved = await new Papers(io, PIN).get(key);
   assert.equal(saved.sent[first.messageId], undefined);
   assert.equal(saved.sent[second.messageId], undefined);
   await port.close();
@@ -1677,7 +1678,7 @@ test("rewind(delete) removes rolled-back turns while keeping the existing draft 
   await until(() => view().canSend);
   assert.equal(view().draft.text, "unsent draft");
   assert.equal(view().events.filter((e) => e.t === "user").length, 0);
-  assert.equal((await new Papers(io).get(key)).sent[first.messageId], undefined);
+  assert.equal((await new Papers(io, PIN).get(key)).sent[first.messageId], undefined);
   await port.close();
 });
 
@@ -1694,7 +1695,7 @@ test("rewind rejects cleanly on rollbackFailure, preserves draft and sent, and c
   await assert.rejects(handle.rewind!(first.messageId, "edit"), { code: "conflict", message: "Provider refused rollback" });
   await until(() => view().canSend);
   assert.equal(view().draft.text, "keep draft");
-  assert.ok((await new Papers(io).get(key)).sent[first.messageId]);
+  assert.ok((await new Papers(io, PIN).get(key)).sent[first.messageId]);
   await port.close();
 });
 
@@ -1730,7 +1731,7 @@ test("preparePaperContext deduplicates sent pages per session, keeps compose rea
   server.inlineMessageContext = true;
   const seenSessions: { metaSent: boolean; pages: number[] }[] = [];
   let dropWindow = false;
-  const port = readingPort(
+  const port = readingPort(PIN,
     {
       resolve: (r) => ({ key: r.itemKey === origin.itemKey ? key : second, title: r.itemKey!, attachmentKey: "ATT11111" }),
       prefix: () => "prefix\n",
@@ -1750,12 +1751,12 @@ test("preparePaperContext deduplicates sent pages per session, keeps compose rea
           includedPages: (dropWindow ? {} : { ATT11111: [nextPage] }) as Record<string, readonly number[]>,
         };
       },
-      paperContext: (o, i, discussion, paperData) => paperContext(o, i, discussion, undefined, paperData),
+      paperContext: (o, i, discussion, paperData) => paperContext(PIN, o, i, discussion, undefined, paperData),
       validate: async () => {},
       uuid: () => crypto.randomUUID(),
       open: () => {},
     },
-    new Papers(io),
+    new Papers(io, PIN),
     server,
   );
   const { handle, view } = await open(port);
@@ -1771,7 +1772,7 @@ test("preparePaperContext deduplicates sent pages per session, keeps compose rea
   // Failed delivery must not record sent pages.
   server.fail = "rejected";
   await assert.rejects(handle.send(intent), { code: "conflict" });
-  await handle.abandon(view().events.find((e) => e.t === "user")?.id ?? (await new Papers(io).get(key)).pending!.messageId);
+  await handle.abandon(view().events.find((e) => e.t === "user")?.id ?? (await new Papers(io, PIN).get(key)).pending!.messageId);
   await until(() => view().canSend);
   server.fail = null;
 
@@ -1825,4 +1826,92 @@ test("preparePaperContext deduplicates sent pages per session, keeps compose rea
   await handle.compose({ ...intent, draftRevision: view().draft.revision, text: "After rewind" });
   assert.deepEqual(seenSessions.at(-1), { metaSent: false, pages: [] });
   await port.close();
+});
+
+test("unparseable and quarantined legacy indexes block only uninitialized project stores", async () => {
+  const { resolveT3StorageDirs } = await import("../../src/t3/papers.ts");
+  for (const [suffix, contents] of [["", "{"], ["", ""], [".corrupt", ""]] as const) {
+    const io = new Memory();
+    const resolve = () => resolveT3StorageDirs(io, DATA, PIN.profile, PIN.environmentId, PIN.projectId);
+    const selected = await resolve();
+    io.data.set(path + suffix, contents);
+    await assert.rejects(resolve(), { code: "conflict" });
+    io.data.set(selected.indexPath, JSON.stringify({ ...PIN, version: 1, papers: {} }));
+    assert.deepEqual(await resolve(), selected);
+    assert.equal(io.data.get(path + suffix), contents);
+    assert.equal(io.writes, 0);
+  }
+});
+
+test("legacy and new project indexes, drafts, images and uploads stay separate across switches", async () => {
+  const { resolveT3StorageDirs } = await import("../../src/t3/papers.ts");
+  const io = new Memory();
+  io.atomic = async (file, text) => { io.data.set(file, text); };
+  io.quarantine = assert.fail;
+  const other = crypto.randomUUID();
+  const dir = (project: string) => resolveT3StorageDirs(io, DATA, PIN.profile, PIN.environmentId, project);
+  assert.equal((await dir(PIN.projectId)).storageDir, DATA + "/t3-projects/" + PIN.environmentId + "_" + PIN.projectId);
+  await new Papers(io, PIN).change(key, p => ({ ...p, draft: draft(1, "legacy"), threadId: PIN.projectId }));
+  const original = io.data.get(path);
+  assert.equal((await dir(PIN.projectId)).storageDir, DATA);
+  const selected = await dir(other);
+  const store = new Papers(io, selected);
+  assert.equal(selected.storageDir, DATA + "/t3-projects/" + PIN.environmentId + "_" + other);
+  await store.change(key, p => ({ ...p, draft: draft(1, "second") }));
+  await store.stage(PIN.projectId + ".png", "image");
+  await store.cacheImage(PIN.projectId, "id", { mime: "image/png", data: "image" });
+  assert(io.blobs.has(selected.pendingDir + "/" + PIN.projectId + ".png"));
+  assert([...io.blobs.keys()].some(k => k.startsWith(selected.storageDir + "/t3-images/")));
+  assert.equal((await new Papers(io, await dir(PIN.projectId)).get(key)).draft.text, "legacy");
+  assert.equal((await new Papers(io, await dir(other)).get(key)).draft.text, "second");
+  assert.equal(io.data.get(path), original);
+  io.data.set(path, "{");
+  assert.equal((await dir(other)).storageDir, selected.storageDir);
+  assert.equal(io.data.get(path), "{");
+});
+
+test("bridge uses a minimal environment, sends only the allowed config and can close during hello", async t => {
+  const { Bridge } = await import("../../src/t3/client.ts");
+  const { validateBridgeConfig } = await import("../../src/t3/wire.ts");
+  const hash = "b".repeat(64);
+  Object.assign(globalThis, { __T3_BRIDGE_SOURCE__: "test", __T3_BRIDGE_HASH__: hash });
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "__T3_BRIDGE_SOURCE__");
+    Reflect.deleteProperty(globalThis, "__T3_BRIDGE_HASH__");
+  });
+  let received!: () => void, exit!: (code: number) => void, reply!: (line: string) => void;
+  const hello = new Promise<void>(resolve => { received = resolve; });
+  const exited = new Promise<number>(resolve => { exit = resolve; });
+  const ops: string[] = [];
+  const bridge = new Bridge(PIN, {
+    run: assert.fail, baseEnv: assert.fail,
+    async spawn(cmd, args, opts) {
+      assert.equal(cmd, PIN.nodePath);
+      assert.deepEqual(args, [DATA + "/t3-bridge/bridge-" + hash + ".cjs"]);
+      assert.deepEqual(opts.env, { HOME: PIN.home, LANG: "en_US.UTF-8", PATH: "/usr/bin:/bin" });
+      return {
+        pid: 1, exited, onStderr() {}, onStdoutLine(fn) { reply = fn; },
+        write(line) {
+          const req = JSON.parse(line);
+          ops.push(req.op);
+          if (req.op === "hello") {
+            assert.deepEqual(req.args, validateBridgeConfig(PIN));
+            for (const field of ["nodePath", "notebook", "cliWrapperPath", "zoteroCliBin"])
+              assert(!(field in req.args));
+            received();
+          } else {
+            assert.equal(req.op, "close");
+            reply(JSON.stringify({ v: 1, id: req.id, ok: true, result: {} }));
+            exit(0);
+          }
+        },
+        async kill() { exit(1); },
+      };
+    },
+  }, { atomic: async () => {}, read: async () => "test" }, async () => {});
+  const call = assert.rejects(bridge.call("config"), { code: "offline" });
+  await hello;
+  await bridge.close();
+  await call;
+  assert.deepEqual(ops, ["hello", "close"]);
 });

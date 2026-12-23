@@ -1,6 +1,6 @@
 // PanelHost: what ui/ gets. This is the only place that knows both the UI's needs and Zotero's APIs.
 import type { AgentRuntime, BackendId, Catalog, ContextChip, PanelHost, Spawner } from "../types.ts";
-import { BACKENDS, CALLOUT_GUIDE, DRAWING_GUIDE, FORMAT_GUIDE, TOOL_SHEET, buildBrief, catalogOf, createRuntime, dirnameOf, isNative, prepareWorkspace, resumeCommand } from "../agent/index.ts";
+import { BACKENDS, CALLOUT_GUIDE, DRAWING_GUIDE, FORMAT_GUIDE, TOOL_SHEET, buildBrief, catalogOf, createRuntime, dirnameOf, handoffTarget, isNative, prepareWorkspace, resumeCommand } from "../agent/index.ts";
 import { ContextTracker, stripBidi } from "./context.ts";
 import { describeContext } from "./describe.ts";
 import { dropChips } from "./drop.ts";
@@ -13,7 +13,10 @@ import { openTarget } from "./open.ts";
 import { chipForHit, search } from "./search.ts";
 import { createGeckoSpawner } from "./spawn-gecko.ts";
 import { createSettingsHost } from "./settings-host.ts";
-import { createT3Host, sanitizeTrialHint } from "./t3-host.ts";
+import { consumeDraggedFigure, createSentImages, livePDF, onAttachFigure, onFigureDragHover, onLiveFigure, openExternalUrl, resolveOrigin } from "./reading.ts";
+import { detectFigures, renderFigureCrop } from "./t3-figures.ts";
+import { T3_TRIAL_LOCKED, TRIAL_BUILD_CONFIG } from "../t3/wire.ts";
+import { createT3Host, openT3Host, sanitizeTrialHint } from "./t3-host.ts";
 import { t } from "../i18n.ts";
 
 export interface HostBundle {
@@ -31,9 +34,13 @@ export interface HostBundle {
 
 export function createHost(opts: { id: string; version: string; win: any; dataDir: string }): HostBundle {
   const { dataDir } = opts;
-  const sh = createSettingsHost(opts);
   const spawner = createGeckoSpawner();
-  const trial = createT3Host(dataDir, spawner);
+  const sh = createSettingsHost(opts, spawner);
+  let trial;
+  if (T3_TRIAL_LOCKED && TRIAL_BUILD_CONFIG) {
+    try { trial = createT3Host(TRIAL_BUILD_CONFIG, dataDir, spawner); }
+    catch { Zotero.logError(new Error("Check the isolated Trial profile and Local API")); }
+  }
   try {
     return assembleHost(opts, sh, spawner, trial);
   } catch (e) {
@@ -43,7 +50,7 @@ export function createHost(opts: { id: string; version: string; win: any; dataDi
   }
 }
 
-function assembleHost(opts: Parameters<typeof createHost>[0], sh: ReturnType<typeof createSettingsHost>, spawner: Spawner, trial: ReturnType<typeof createT3Host>): HostBundle {
+function assembleHost(opts: Parameters<typeof createHost>[0], sh: ReturnType<typeof createSettingsHost>, spawner: Spawner, trial?: ReturnType<typeof createT3Host>): HostBundle {
   const { win, dataDir } = opts;
   const { settings, store, images, skills, chatFolder, defaultFolder } = sh;
   const context = new ContextTracker(opts.id);
@@ -88,7 +95,15 @@ function assembleHost(opts: Parameters<typeof createHost>[0], sh: ReturnType<typ
       return session;
     },
   };
-  const check = createDoctor({ win, spawner, runtime, settings, trial });
+  let lease = trial;
+  let disposed = false;
+  let operations = Promise.resolve();
+  function serialize<T>(fn: () => Promise<T>) {
+    const work = operations.then(fn);
+    operations = work.then(() => {}, () => {});
+    return work;
+  }
+  const check = createDoctor({ win, spawner, runtime, settings, get trial() { return lease; } });
   // Agent folders whose zotero-cli skill this run has already brought up to date (`folder`, then where zotero-cli is).
   const prepared = new Set<string>();
   const doctor = () => { prepared.clear(); return check(); };
@@ -96,18 +111,65 @@ function assembleHost(opts: Parameters<typeof createHost>[0], sh: ReturnType<typ
   // The context settings decide what the tracker hands over, wherever they were changed.
   const offSettings = sh.host.onSettingsChange(() => context.refresh());
 
+  const sent = createSentImages(dataDir);
+  function activeOrigin() {
+    const att = context.activeReader(win)?._item;
+    return livePDF(att) ? resolveOrigin({ libraryID: att.libraryID, attachmentKey: att.key }) : null;
+  }
+
   const host: PanelHost = {
     ...sh.host,
     t3: trial?.port,
+    openT3: () => serialize(async () => {
+      if (disposed) throw new Error("Panel closed");
+      lease ??= await openT3Host(dataDir, spawner, settings);
+      if (disposed) {
+        await lease.dispose();
+        lease = undefined;
+        throw new Error("Panel closed");
+      }
+      return lease.port;
+    }),
+    closeT3: () => serialize(async () => {
+      const old = lease;
+      lease = undefined;
+      await old?.dispose();
+    }),
+    reading: {
+      async listFigures(options) {
+        const origin = activeOrigin();
+        return origin ? detectFigures(origin, options) : [];
+      },
+      async renderFigure(candidate) {
+        const { ref, paperKey } = candidate;
+        const origin = ref === undefined ? activeOrigin() : resolveOrigin(ref);
+        if (!origin) throw new Error("Open the PDF in Zotero");
+        if (paperKey !== undefined && origin.key !== paperKey)
+          throw new Error("This figure belongs to a different paper");
+        if (ref) {
+          const { libraryID, itemKey, attachmentKey } = ref;
+          if (itemKey !== undefined && origin.key !== `${libraryID}:${itemKey}`)
+            throw new Error("The figure attachment no longer belongs to this paper");
+          // A standalone attachment is its own paper, even when it is not a PDF.
+          if (!origin.attachments?.some((key) =>
+            (attachmentKey === undefined || key === attachmentKey) && livePDF(Zotero.Items.getByLibraryAndKey(libraryID, key))))
+            throw new Error("The original PDF is unavailable");
+        }
+        return renderFigureCrop(origin, candidate);
+      },
+      onAttachFigure, onLiveFigure, onFigureDragHover, consumeDraggedFigure, openExternalUrl,
+      saveSentImage: sent.saveSentImage, loadSentImage: sent.loadSentImage,
+    },
+    handoffTarget: (s) => handoffTarget(s.backend, s.cwd, s.agentSessionId),
     runtime,
     currentContext() {
       const s = settings();
-      if (!trial && !s.followFocus) return [];
+      if (!lease && !T3_TRIAL_LOCKED && !s.followFocus) return [];
       return context.current(win)
         .filter((c) => s.attachSelection || c.kind !== "selection")
         .map((c) => {
           if (c.kind === "area" && !s.attachAreas) return { ...c, image: undefined };
-          if (trial && c.kind === "reader" && c.text) return { ...c, text: sanitizeTrialHint(c.text) };
+          if ((lease || T3_TRIAL_LOCKED) && c.kind === "reader" && c.text) return { ...c, text: sanitizeTrialHint(c.text, lease?.config.cliWrapperPath) };
           return c;
         });
     },
@@ -132,13 +194,24 @@ function assembleHost(opts: Parameters<typeof createHost>[0], sh: ReturnType<typ
     paperContext: (chips, ready) => papers.context(chips, ready),
     describeContext: (chips: ContextChip[]) => describeContext(chips),
 
-    async setSettings(patch) { await sh.host.setSettings(patch); context.refresh(); },
+    async setSettings(patch) {
+      const auto = patch.autoAttach ?? patch.t3AutoAttach;
+      await sh.host.setSettings(auto === undefined ? patch : { ...patch, autoAttach: auto, t3AutoAttach: auto });
+      context.refresh();
+    },
     async resetSettings() { await sh.host.resetSettings(); context.refresh(); },
 
     sessions: () => store.sessions(),
     loadEvents: (id) => store.loadEvents(id),
     appendEvent: (s, ev) => store.appendEvent(s, ev),
-    deleteSession: (id) => store.deleteSession(id),
+    async deleteSession(id) {
+      await store.deleteSession(id);
+      await sent.deleteSessionImages(id).catch((e) => Zotero.logError(e));
+    },
+    async clearHistory() {
+      await sh.host.clearHistory();
+      await sent.clearAllSentImages().catch((e) => Zotero.logError(e));
+    },
     renameSession: (id, title) => store.renameSession(id, title),
     paperTitle(chips: ContextChip[]): string | null {
       // The same resolution describe.ts gives the <zotero-context> block: the open reader's paper, else the first item chip.
@@ -188,5 +261,18 @@ function assembleHost(opts: Parameters<typeof createHost>[0], sh: ReturnType<typ
       return { cwd, brief: `${buildBrief()}\n\n${TOOL_SHEET}\n\n${DRAWING_GUIDE}\n\n${CALLOUT_GUIDE}\n\n${FORMAT_GUIDE}`, env: key && varName ? { [varName]: key } : {} };
     },
   };
-  return { host, spawner, context, prefetchPaper: () => { if (!trial) papers.prefetch(host.currentContext()); }, importImage: images.importImage, knownCatalog: (b) => b === "custom" ? undefined : known.get(b), dispose: () => { trial?.dispose(); offSettings(); sh.dispose(); context.stop(); } };
+  return {
+    host, spawner, context,
+    prefetchPaper: () => { if (!lease && !T3_TRIAL_LOCKED) papers.prefetch(host.currentContext()); },
+    importImage: images.importImage,
+    knownCatalog: (b) => b === "custom" ? undefined : known.get(b),
+    dispose() {
+      disposed = true;
+      void lease?.dispose();
+      lease = undefined;
+      offSettings();
+      sh.dispose();
+      context.stop();
+    },
+  };
 }

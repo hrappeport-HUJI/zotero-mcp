@@ -1,26 +1,26 @@
 # T3 Code Reading Workspace Setup
 
-This fork extends [Zotero MCP / Zotero Agent](https://github.com/54yyyu/zotero-mcp) with a **T3 Code** backend and a quieter reading-margin UI:
+This fork extends [Zotero MCP / Zotero Agent](https://github.com/54yyyu/zotero-mcp) with a single universal `.xpi` that defaults to **Stock ACP** (`Claude Code`, `Codex`, `pi`, `OpenCode`, `Custom`) and offers **T3 Code** as a runtime option in the provider picker (macOS):
 
-- **T3 Code bridge** (`plugin/src/t3/bridge.ts`): connects Zotero Agent over loopback (`127.0.0.1:3773`) to your T3 Code server with scoped 1-hour session leases, multi-provider switching with portable handoffs, and approval cards.
+- **T3 Code bridge** (`plugin/src/t3/bridge.ts`): bundled generically into the lazy `panel.js` with zero personal paths, UUIDs, or build-time config. Connects over loopback (`127.0.0.1:3773`) with scoped session leases, multi-provider switching with portable handoffs, and approval cards.
 - **Quiet Reading Margin UI**: slim header, native hidden paper context (`t3-context://`) with clean visible blockquotes, lazy-loaded sent-message thumbnails with lightbox/zoom, and an **Auto** toggle (off by default) for live PDF selection/figure context.
 - **Inline `za-marks` proposals**: proposed highlights, areas, and notes stay off the PDF until you press **Add**, support per-mark and batch **Undo**, and offer an **Agent marks only** filter on supported Zotero 10 readers.
-- **On-PDF figure workflow**: automatic SDT/PDF.js figure detection, click-to-highlight, cross-iframe pointer drag into the chat composer, and an interactive **8-handle adjustable crop** mode.
+- **On-PDF figure workflow**: automatic SDT/PDF.js figure detection, click-to-highlight, cross-iframe pointer drag into the chat composer, and an interactive **8-handle adjustable crop** mode (hold `C` to crop/resize).
 
 ---
 
 ## Prerequisites
 
-- **Zotero 10** (tested on 10.0.11, macOS)
+- **Zotero 10** (macOS for T3 Code mode)
 - **T3 Code** running locally on `127.0.0.1:3773` with `~/.t3/bin/t3` available
-- **Node 24+**
+- **Node 22+**
 - **[`uv`](https://docs.astral.sh/uv/)** (for installing `zotero-cli`)
 
 ---
 
 ## Setup
 
-### 1. Install `zotero-cli`
+### 1. Install `zotero-cli` and enable Zotero Local API
 
 From the repository root:
 
@@ -30,11 +30,12 @@ uv tool install .
 
 Verify `zotero-cli` is executable (typically `~/.local/bin/zotero-cli`).
 
+In Zotero, enable **Settings → Advanced → Allow other applications on this computer to communicate with Zotero** (`extensions.zotero.httpServer.localAPI.enabled = true`, default port `23119`).
+
 ### 2. Create a T3 Code reading workspace
 
 1. Create a folder for your paper-reading workspace (for example, `~/Research/Literature`) and open it as a project in T3 Code.
-2. Note your T3 **`projectId`** and **`environmentId`** (UUIDs from T3 Code's project/environment details).
-3. Add an `AGENTS.md` (and optional symlink `CLAUDE.md -> AGENTS.md`) in that workspace folder with standing read-only and mark-proposal instructions:
+2. Add an `AGENTS.md` (and optional symlink `CLAUDE.md -> AGENTS.md`) in that workspace folder with standing read-only and mark-proposal instructions:
 
 `````markdown
 # Literature Reading Workspace
@@ -63,53 +64,7 @@ This folder is used for reading and discussing academic papers alongside Zotero.
 ````
 `````
 
-### 3. Configure `plugin/t3.local.json`
-
-Copy the template and fill in your machine-specific values (`plugin/t3.local.json` is gitignored):
-
-```sh
-cp plugin/t3.example.json plugin/t3.local.json
-```
-
-Fields:
-
-| Field | Required | Description |
-|---|---|---|
-| `profileDir` | Yes | Absolute path to your Zotero profile directory (from *Help → Troubleshooting Information → Profile Folder*) |
-| `workspaceRoot` | Yes | Absolute path to your T3 reading workspace folder |
-| `projectId` | Yes | UUID of your T3 Code reading project |
-| `environmentId` | Yes | UUID of your T3 Code environment |
-| `home` | No | Defaults to `os.homedir()` |
-| `dataDir` | No | Defaults to `<home>/Zotero` |
-| `port` | No | Zotero Local API port (defaults to `23119`) |
-| `nodePath` | No | Path to Node 24+ binary (defaults to the Node running `build.mjs`) |
-| `t3Bin` | No | Path to `t3` CLI (defaults to `<home>/.t3/bin/t3`) |
-| `zoteroCliBin` | No | Path to `zotero-cli` binary (defaults to `<home>/.local/bin/zotero-cli`) |
-| `runtimeMode` | No | Default T3 runtime mode for new paper threads: `approval-required` (default), `auto-accept-edits`, `auto`, or `full-access`. Trial builds always stay in `approval-required`. |
-| `notebook` | No | Optional local Obsidian vault config (`{ "root": "/Users/yourname/ObsidianVault", "vault": "YourVault", "dirs": ["Library/Literature", "Library/Ideas", "Library/LabNotebook", "Library/Projects"], "reviewDir": "Review" }`). Enables the quiet **In your notebook** echo bar and `⋯ → Draft vault note…` / `Send to Review` cards (always disabled when omitted or in Trial). |
-
-*(To run tests or CI builds without a local config, set `ZMC_T3_ALLOW_DEMO=1`. To target an isolated Trial profile on port `23217`, build with `ZMC_T3_PROFILE=trial`.)*
-
-### 4. Create the read-only CLI wrapper & enable Zotero Local API
-
-The plugin validates an exact read-only wrapper at `<profileDir>/zotero-chat/bin/zotero-cli` (no symlinks anywhere in the path):
-
-```sh
-mkdir -p -m 700 "<profileDir>/zotero-chat/bin"
-cat > "<profileDir>/zotero-chat/bin/zotero-cli" <<'EOF'
-#!/bin/sh
-export ZOTERO_LOCAL=true ZOTERO_LOCAL_PORT=23119 ZOTERO_LOCAL_WRITE=false ZOTERO_DB_PATH="<dataDir>/zotero.sqlite"
-unset ZOTERO_LOCAL_API_KEY ZOTERO_API_KEY ZOTERO_LOCAL_SERVER_ID
-exec "<zoteroCliBin>" "$@"
-EOF
-chmod 700 "<profileDir>/zotero-chat/bin/zotero-cli"
-```
-
-Replace `<profileDir>`, `<dataDir>`, and `<zoteroCliBin>` with the exact values from `plugin/t3.local.json`.
-
-In Zotero, enable **Settings → Advanced → Allow other applications on this computer to communicate with Zotero** (`extensions.zotero.httpServer.localAPI.enabled = true`).
-
-### 5. Build and install the plugin
+### 3. Build and install the single universal `.xpi`
 
 ```sh
 cd plugin
@@ -117,14 +72,55 @@ npm ci
 npm run build
 ```
 
-This writes `plugin/dist/zotero-agent.xpi`. In Zotero, open **Tools → Plugins**, click the gear menu → **Install Plugin From File…**, and select `plugin/dist/zotero-agent.xpi`.
+No `t3.local.json` or separate T3 build is required. This writes `plugin/dist/zotero-agent.xpi`. In Zotero, open **Tools → Plugins**, click the gear menu → **Install Plugin From File…**, and select `plugin/dist/zotero-agent.xpi`.
+
+### 4. Select T3 Code in Welcome or Settings
+
+1. Open the Zotero Agent panel (or **Zotero → Settings → Zotero Agent**).
+2. Under **Agent**, select **T3 Code** (no UUID hunting required).
+3. Click the refresh button (`↻`) if needed to load active projects from your local T3 Code server, and pick your reading workspace from the dropdown.
+4. Choose the default **New papers** mode: **Ask before acting** (`approval-required`, default), **Auto-accept edits** (`auto-accept-edits`), or **Auto** (`auto`).
+5. *(Optional)* Choose an **Obsidian vault** folder (off by default; expects `Library/Literature` and `Review`) to enable the quiet **In your notebook** echo bar and `⋯ → Draft vault note…` / **Send to Review** cards.
+6. Click **Use T3 Code**.
+
+You can switch back to Stock ACP anytime via **⋯ → Settings** inside the T3 reading header (or the Settings button on offline/error screens) without reinstalling the add-on. Translate continues running on your last selected ACP agent.
+
+### Automatic wrapper & per-project storage
+
+- **Read-only CLI wrapper:** When T3 opens, Zotero Agent automatically generates and verifies a hardened read-only wrapper at `<profileDir>/zotero-chat/bin/zotero-cli` (no manual shell script step). It runs with an isolated `HOME` (`<profileDir>/zotero-chat/cli-home`), `ZOTERO_NO_CLAUDE=true`, `ZOTERO_LOCAL=true`, `ZOTERO_LOCAL_PORT=23119`, `ZOTERO_LOCAL_WRITE=false`, API keys unset, strict symlink checks, and a read-only subcommand allowlist (allowing group library reads with validated `ZOTERO_LIBRARY_ID`/`ZOTERO_LIBRARY_TYPE`).
+- **Per-project storage:** T3 paper indexes, drafts, pending uploads, anchors, and cached previews live under `<profileDir>/zotero-chat/t3-projects/<environmentId>_<projectId>/`. Existing legacy `<profileDir>/zotero-chat/t3-papers.json` indexes continue to be used in place for their matching project. Switching projects or switching to Stock ACP preserves every project's state intact.
+
+---
+
+## Developer / Trial build
+
+For isolated automated or manual testing against a dedicated Zotero Trial profile on port `23217`, you can still build a compile-time locked Trial `.xpi`:
+
+```sh
+cd plugin
+ZMC_T3_PROFILE=trial ZMC_T3_CONFIG=/path/to/trial.json npm run build
+```
+
+Trial builds lock the profile, data directory, project, environment, workspace, and port `23217`, force `approval-required` mode, disable Notebook Margin, and keep `ZOTERO_LOCAL_WRITE=false` on the Trial wrapper. (`ZMC_T3_PROFILE=trial node --test test/t3/*.test.ts` runs the Trial isolation suite.)
 
 ---
 
 ## Privacy & safety notes
 
-- **Read-only CLI wrapper:** `ZOTERO_LOCAL_WRITE=false` blocks writes via `zotero-cli`, though provider shell tools are **not** OS-sandboxed. By default new threads launch in **`approval-required`** mode so you can review command approval cards; if you opt into `auto` or another mode in `plugin/t3.local.json`, existing threads stay in their original mode until a new thread is created.
-- **Local paper text cache:** To answer ordinary reading questions without shell tool calls, extracted PDF text (with `[p.N]` / printed page labels) is cached under `<profileDir>/zotero-chat/papers/` (never inside `workspaceRoot`) with LRU pruning (200 MB / 60 days). Each thread deduplicates sent page windows per active provider session so follow-up questions on the same page send no duplicate prose.
+- **No executable paths or tokens in prefs:** Zotero preferences store only your selected T3 environment UUID, project UUID, workspace root, default new-paper mode, and optional Obsidian vault root. `node`, `~/.t3/bin/t3`, and `zotero-cli` are discovered at runtime.
+- **Discovery lease:** Refreshing the project list runs a one-shot `bridge --discover` call with a 5-minute `orchestration:read` bearer session and revokes it in `finally` before exiting (never run passively on Preferences open).
+- **Read-only CLI wrapper:** `ZOTERO_LOCAL_WRITE=false` and the subcommand allowlist block writes through the wrapper, though provider shell tools are **not** OS-sandboxed. By default new threads launch in **`approval-required`** mode so you can review command approval cards; existing threads keep the mode they started in.
+- **Local paper text cache:** Extracted PDF text (with `[p.N]` / printed page labels) is cached under `<profileDir>/zotero-chat/papers/` (never inside `workspaceRoot`) with LRU pruning (200 MB / 60 days). Each thread deduplicates sent page windows per active provider session so follow-up questions on the same page send no duplicate prose.
 - **Loopback update URL:** `plugin/addon.json` keeps a dead loopback `updateUrl` so upstream auto-updates will not overwrite your local fork build.
 - **Provider data controls:** Before opening unpublished manuscripts, check model-training toggles for each provider you enable in T3 Code and remember that switching providers sends text history to the new provider.
 - **Zotero Sync:** Check **Settings → Sync → Sync full-text content** — Zotero defaults this to on, which uploads extracted PDF text to zotero.org.
+
+---
+
+## Known issues
+
+- **Stock ACP: resuming a Codex Desktop handoff back into Zotero (`thread_active_writer`)**
+  - **Symptom:** Clicking **Continue in… ↗ → Open in Codex ↗** hands off cleanly, but clicking **Resume in Zotero** fails with *"This conversation is still open in the external app. Close it there, then click Retry."* (`ActiveWriterError` in `plugin/src/agent/jsonrpc.ts` / `plugin/src/ui/chat.ts`) even after switching away from the thread in Codex Desktop.
+  - **Cause:** Codex enforces an exclusive OS file lock per loaded thread (`~/.codex/thread-writer-locks/<id>.lock`). Codex Desktop (`ChatGPT.app`) runs its own private stdio `codex app-server` and keeps up to 10 inactive threads subscribed/locked for 3 hours (`10,800,000 ms`), so Zotero's separate `codex-acp` `codex app-server` gets `already has an active writer` on `thread/resume`. (Claude Code does not hold an idle OS writer lock on its JSONL file, so Claude Desktop → Zotero resumes without closing the app.)
+  - **Workarounds today:** Quit Codex Desktop (`⌘Q`) then click **Retry**; use **Continue in terminal** (`codex resume <id>`) and exit the CLI when returning; or use **T3 Code** mode (single shared server).
+  - **Future ideas to investigate:** Verify whether `codex-acp`'s `session/fork` (`thread/fork`) can read a locked thread's rollout without acquiring the source writer lock, and if so offer a **Continue as branch** action alongside **Retry** (importing the external turns into a branched thread without quitting Codex Desktop); also clarify the Codex-specific banner wording to mention quitting Codex (`⌘Q`).

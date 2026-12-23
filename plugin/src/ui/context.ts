@@ -36,6 +36,12 @@ export class ChipState {
     this.dismissed.delete(c.id);
   }
 
+  /** Put back a chip from an unsent draft: one pinned from the context is pinned again, one added by hand is added again. */
+  restore(c: ContextChip): void {
+    if (c.auto && c.pinned) this.pinned.set(c.id, c);
+    else this.add(c, c.pinned);
+  }
+
   remove(c: ContextChip): void {
     if (c.auto) { this.dismissed.add(c.id); this.pinned.delete(c.id); }
     else this.added = this.added.filter((x) => x.id !== c.id);

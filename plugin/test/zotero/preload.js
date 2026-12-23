@@ -88,7 +88,7 @@ async function main(ctx) {
   out.firstBlock = block(e1);
   check(new RegExp(`About item ${a.item.key}: Ann Bell, Bo Smith · 2017 · Journal of Tests · DOI 10\\.1000/test\\.2017 · 4 pages\\nTags: labor, to-read\\nIn collections: Pay gaps\\nAbstract: We test whether`).test(e1.prompt), "turn 1 has the metadata: " + out.firstBlock);
   check(/Abstract: [^\n]{1500}\n/.test(e1.prompt) && /…\n/.test(e1.prompt), "the abstract is capped at 1,500 characters");
-  check(e1.prompt.includes(`Full text is at ${file} (4 pages, page markers like [p.7]); read it with grep/sed or zotero-cli read for specific pages.`), "turn 1 names the file");
+  check(e1.prompt.includes(`Full text is at ${file} (4 pages, page markers like [p.7] or [p.7 | label 343]); read it with grep/sed or zotero-cli read for specific pages.`), "turn 1 names the file");
   check(e1.prompt.indexOf("Reading in the Zotero reader") < e1.prompt.indexOf("About item"), "after the reader line");
   check(!e2.prompt.includes("About item") && !e2.prompt.includes("Full text is at"), "turn 2 repeats neither: " + block(e2));
   check(/About item [^\n]*\nTags: labor, seminar, to-read/.test(e3.prompt) && !e3.prompt.includes("Full text is at"), "changed metadata goes again, the file line does not: " + block(e3));

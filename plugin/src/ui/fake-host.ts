@@ -6,11 +6,18 @@ import { t } from "../i18n.ts";
 import { DIAGRAM_ANSWER, MERMAID_ANSWER } from "./fake-diagrams.ts";
 import { FakeSkills } from "./fake-skills.ts";
 import type {
-  AgentRuntime, AgentSession, BackendId, BackendStatus, Catalog, ChatEvent, ContextChip, DoctorCheck, ItemHit, NoteRequest, PanelHost,
-  PanelSettings, PermissionOption, PromptInput, SavedSession, StartOpts, ZoteroRef,
+  AgentRuntime, AgentSession, BackendId, BackendStatus, Catalog, ChatEvent, ContextChip, DoctorCheck, HandoffTarget, ItemHit, NoteRequest, PanelHost,
+  PanelSettings, PermissionOption, PromptInput, ReadingHost, SavedSession, StartOpts, T3DiscoveryResult, T3Settings, T3SetupHost, T3Status, ZoteroRef,
 } from "../types.ts";
+import type { PaperHandle, PaperKey, ReadingPort, ReadingView } from "../t3/contracts.ts";
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+// As agent/backends.ts and zotero/reading.ts: a pasteable session id, and the Codex thread URL the app opener takes.
+const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
+const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+const EXTERNAL_HANDOFF_URL = /^(?:codex:\/\/threads\/|claude:\/\/resume\?session=)[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+const hex = (n: number) => Array.from({ length: n }, () => Math.floor(Math.random() * 16).toString(16)).join("");
+const fakeUuid = () => `${hex(8)}-${hex(4)}-4${hex(3)}-a${hex(3)}-${hex(12)}`;
 
 // A tiny valid PNG (a light page with a grey figure), as base64, for the Selected Area card.
 const AREA_PNG = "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";
@@ -34,6 +41,12 @@ interface FakeOptions {
   welcome?: boolean;
   /** Zotero's UI locale ("de-DE"); the preview's `?lang=`. English by default, which the behavior tests read. */
   locale?: string;
+  /** Offer reader services (sent-picture store, external links): the stock panel's Auto pill and picture thumbnails. */
+  reading?: boolean;
+  /** Offer T3 Code: `t3Setup`, `openT3` and `closeT3`, scripted through `host.t3Sim`. Without it the panel has no T3 at all. */
+  t3?: boolean;
+  /** As a Trial build: T3 only, with nothing to choose. */
+  t3Locked?: boolean;
 }
 
 interface Sim {
@@ -167,7 +180,8 @@ class FakeSession implements AgentSession {
     this.model = opts.model || cat.model || "";
     this.mode = opts.mode || cat.mode || "";
     this.effort = opts.effort || cat.effort || "";
-    this.sessionId = opts.resumeSessionId ?? `agent-${Math.random().toString(36).slice(2, 8)}`;
+    // Codex names its threads with a UUID (what its app's codex://threads/ URL takes); the others with any plain id.
+    this.sessionId = opts.resumeSessionId ?? (opts.backend === "codex" ? fakeUuid() : `agent-${Math.random().toString(36).slice(2, 8)}`);
   }
   models() { return this.sim.catalogs[this.backend].models; }
   currentModel() { return this.model; }
@@ -285,12 +299,89 @@ class FakeSession implements AgentSession {
   private end(turn: string, stop: "cancelled" | "error") { this.emit({ t: "turn_end", turn, stop }); }
 }
 
+// ───────────────────────────── T3 Code ─────────────────────────────
+
+export const FAKE_T3: T3Settings = { enabled: true, environmentId: "env-1", projectId: "p-lit", workspaceRoot: "/Users/you/Literature", projectName: "Literature", runtimeMode: "approval-required" };
+
+/** T3 Code as the host sees it: what it answers next, and what was asked of it. */
+export class FakeT3 {
+  status: T3Status = { supported: true, state: "ready", version: "0.1.9", projectName: "Literature" };
+  statusFails: string | null = null;
+  discovery: T3DiscoveryResult = {
+    environmentId: "env-1", serverVersion: "0.1.9",
+    projects: [{ id: "p-lit", name: "Literature", workspaceRoot: "/Users/you/Literature" }, { id: "p-thesis", name: "Thesis", workspaceRoot: "/Users/you/Documents/Thesis" }],
+  };
+  discoverFails: string | null = null;
+  /** Vault folders that are refused, with the reason. */
+  badVaults: Record<string, string> = {};
+  /** What openT3() rejects with, and what it waits for first. */
+  openFails: string | null = null;
+  openGate: Promise<void> | null = null;
+  /** In order: "status", "discover", "openApp", "open", "opened", "close". */
+  calls: string[] = [];
+  /** The view every paper shows. */
+  view: Partial<ReadingView> = {};
+  acquireFails: string | null = null;
+  /** Listeners the panel holds on the port and its papers now (0 once it let go of them). */
+  held = 0;
+
+  count(call: string): number { return this.calls.filter((c) => c === call).length; }
+  readonly setup: T3SetupHost = {
+    status: async () => { this.calls.push("status"); if (this.statusFails) throw new Error(this.statusFails); return this.status; },
+    discover: async () => { this.calls.push("discover"); if (this.discoverFails) throw new Error(this.discoverFails); return this.discovery; },
+    validateNotebookRoot: async (path) => (this.badVaults[path] ? { ok: false, reason: this.badVaults[path] } : { ok: true }),
+    openT3App: async () => { this.calls.push("openApp"); },
+  };
+  async open(): Promise<ReadingPort> {
+    this.calls.push("open");
+    if (this.openGate) await this.openGate;
+    if (this.openFails) throw new Error(this.openFails);
+    this.calls.push("opened");
+    return this.port();
+  }
+  private hold(): () => void { let on = true; this.held++; return () => { if (on) { on = false; this.held--; } }; }
+  private port(): ReadingPort {
+    return {
+      acquire: async (ref) => { if (this.acquireFails) throw new Error(this.acquireFails); return this.paper(`${ref.libraryID}:${ref.itemKey}` as PaperKey); },
+      background: () => this.hold(),
+      openPaper: async () => {},
+      onReveal: () => this.hold(),
+    };
+  }
+  private paper(paperKey: PaperKey): PaperHandle {
+    const release = this.hold();
+    let view: ReadingView = {
+      paperKey, paperTitle: FAKE_PAPERS[paperKey.split(":")[1] ?? ""] ?? "A paper", threadId: null, sync: "idle", reconciling: false, canSend: true, runtimeMode: null,
+      draft: { revision: 0, text: "", chips: [] }, events: [], meta: new Map(), hasMoreHistory: false,
+      providers: [{ instanceId: "codex", driver: "codex", label: "Codex", available: true, models: [{ slug: "gpt", name: "GPT", isDefault: true }] }],
+      selected: { instanceId: "codex", model: "gpt" }, activeRunId: null, requests: [], omitted: [], anchors: [], corrections: [], marks: [], agentFilter: "off", ...this.view,
+    };
+    const nothing = async () => {};
+    return {
+      paperKey,
+      watch: (cb) => { const off = this.hold(); cb(view); return off; },
+      draft: (d) => { view = { ...view, draft: d }; },
+      compose: async (i) => ({ text: i.text, chips: [] }),
+      send: async () => ({ messageId: "m1", threadId: "t1" }),
+      marks: async () => ({ done: [], skipped: [] }),
+      retryDelivery: nothing, abandon: nothing, select: nothing, interrupt: nothing, respond: nothing, earlier: nothing, reconnect: nothing, openT3: nothing,
+      reattach: nothing, dismissHandoff: nothing, relink: nothing, correct: nothing, agentFilter: nothing, release,
+    };
+  }
+}
+
 // ───────────────────────────── the host ─────────────────────────────
 
 export class FakeHost implements PanelHost {
   readonly sim: Sim;
   readonly runtime: AgentRuntime;
   readonly skills = new FakeSkills();
+  reading?: ReadingHost;
+  readonly t3Sim = new FakeT3();
+  t3Setup?: T3SetupHost;
+  readonly t3Locked?: boolean;
+  openT3?: () => Promise<ReadingPort>;
+  closeT3?: () => Promise<void>;
   private settings: PanelSettings = defaultSettings();
   private ctx: ContextChip[] = [];
   private ctxCbs = new Set<() => void>();
@@ -322,6 +413,21 @@ export class FakeHost implements PanelHost {
     this.ctx = [];
     sim.setContext(o.context ?? "item");
     if (!o.noHistory) this.seedHistory(!!o.stress);
+    if (o.reading) {
+      const images = new Map<string, { mime: "image/png"; data: string }>();
+      this.reading = {
+        saveSentImage: async (sid, img) => { const id = `img${images.size + 1}`; images.set(`${sid}/${id}`, { mime: "image/png", data: img.data }); return id; },
+        loadSentImage: async (sid, id) => images.get(`${sid}/${id}`) ?? null,
+        // As zotero/reading.ts: only Codex thread and Claude Desktop resume URLs with a lowercase UUID open; anything else is refused.
+        openExternalUrl: async (url) => { if (typeof url !== "string" || !EXTERNAL_HANDOFF_URL.test(url)) return false; sim.opened.push(url); return true; },
+      };
+    }
+    if (o.t3Locked) this.t3Locked = true;
+    if (o.t3 || o.t3Locked) {
+      this.t3Setup = this.t3Sim.setup;
+      this.openT3 = () => this.t3Sim.open();
+      this.closeT3 = async () => { this.t3Sim.calls.push("close"); };
+    }
     this.runtime = {
       detect: async () => { await sleep(10); return this.statuses(); },
       catalog: async (b) => {
@@ -478,9 +584,22 @@ export class FakeHost implements PanelHost {
   async removeImage() { this.sim.image = null; }
   /** What each backend's own CLI takes to continue a session; the folder is quoted for the shell. */
   resumeCommand(s: SavedSession) {
-    if (s.backend === "custom") return null;
+    if (s.backend === "custom" || !SAFE_ID.test(s.agentSessionId)) return null;
     const cmd = { "claude-code": `claude --resume ${s.agentSessionId}`, codex: `codex resume ${s.agentSessionId}`, pi: `pi --session ${s.agentSessionId}`, opencode: `opencode --session ${s.agentSessionId}` }[s.backend];
     return s.agentSessionId ? `cd '${s.cwd.replace(/'/g, "'\\''")}' && ${cmd}` : null;
+  }
+  /** As agent/backends.ts handoffTarget: Codex opens its app by URL, Claude Code has a desktop command. */
+  handoffTarget(s: SavedSession): HandoffTarget | null {
+    const terminalCmd = this.resumeCommand(s);
+    if (!terminalCmd) return null;
+    if (s.backend === "codex") return UUID.test(s.agentSessionId) ? { appLabel: "Codex", appUrl: `codex://threads/${s.agentSessionId}`, terminalCmd } : { appLabel: "Codex", terminalCmd };
+    if (s.backend === "claude-code") {
+      const desktopCmd = terminalCmd.replace("claude --resume", "claude --desktop --resume");
+      return UUID.test(s.agentSessionId)
+        ? { appLabel: "Claude Desktop", appUrl: `claude://resume?session=${s.agentSessionId}`, desktopCmd, terminalCmd }
+        : { appLabel: "Claude Desktop", desktopCmd, terminalCmd };
+    }
+    return { terminalCmd };
   }
   async prepareSession(cwd?: string) { this.sim.preparedCwd.push(cwd); return { cwd: cwd ?? this.folder(), brief: "You are in a Zotero side panel.", env: {} }; }
 

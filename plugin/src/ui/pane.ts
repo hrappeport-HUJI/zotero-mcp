@@ -16,6 +16,7 @@ const PANE_STYLES = `
 .zmc--pane .set { padding: var(--s1) 0 var(--s4); }
 `;
 
+/** T3 Code's card works here too, from the host's `t3Setup`/`t3Locked`. Opening the pane only looks at its status: projects are read on a click, and no port is ever opened. */
 export function mountSettings(root: ShadowRoot, host: SettingsHost, catalogReady: (b: BackendId) => boolean): { dispose(): void } {
   initEnv(root);
   const language = () => setLanguage(resolveLanguage(host.getSettings().uiLanguage, host.locale()));

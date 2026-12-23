@@ -41,6 +41,24 @@ export class ResumeError extends Error {
   }
 }
 
+/** session/load was refused because another client (the desktop app, a terminal) still holds the conversation open for writing. Never answered with a fresh session: the user closes it there and retries. */
+export class ActiveWriterError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ActiveWriterError";
+  }
+}
+
+/** What bridges say when another process holds the conversation open: "thread is locked", "locked by another process", "already open"... */
+const ACTIVE_WRITER = /thread_active_writer|active.?writer|(?:session|thread|conversation).*\blocked\b|locked by another|already (?:open|in use)|already.*in use|in use by another/i;
+
+/** The refusal a bridge gives when another process holds the conversation (`data.reason`, else the message). */
+export function isActiveWriter(e: unknown): boolean {
+  if (!(e instanceof JsonRpcError)) return false;
+  const reason = (e.rpc.data as { reason?: unknown } | null | undefined)?.reason;
+  return reason === "thread_active_writer" || ACTIVE_WRITER.test(e.message);
+}
+
 export class JsonRpcPeer {
   #nextId = 1;
   #pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();

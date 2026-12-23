@@ -1,6 +1,6 @@
 // Quiet Reading Margin T3 panel controller.
 // Binds strictly to ReadingPort / PaperHandle / ReadingView from plugin/src/t3/contracts.ts.
-// Stock ACP panel (index.ts) remains untouched when host.t3 is absent.
+// Which panel shows, this one or the stock ACP one (index.ts), is decided in shell.ts.
 import type { ContextChip, MountPanel, PanelHost, ZoteroRef } from "../types.ts";
 import type {
   Anchor,
@@ -18,7 +18,6 @@ import type {
   RowKey,
   Target,
 } from "../t3/contracts.ts";
-import { RUNTIME_MODE } from "../t3/wire.ts";
 import { copyText, env, h, icon, initEnv, setKids } from "./dom.ts";
 import { imageChips, imageFiles } from "./images.ts";
 import { Feed } from "./messages.ts";
@@ -33,7 +32,7 @@ import { requestCardSig } from "./t3-cards.ts";
 import { BackgroundRail, ConnBanner, HeaderChrome, readingEmptyState } from "./t3-chrome.ts";
 import { T3ContextStrip } from "./t3-context.ts";
 import { FIGURE_DRAG_MIME, T3FiguresPopover } from "./t3-figures-ui.ts";
-import { openLightbox, openReadOnlyModal } from "./t3-lightbox.ts";
+import { closeModals, openLightbox, openReadOnlyModal } from "./t3-lightbox.ts";
 import type { NormRect } from "./t3-lightbox.ts";
 import { T3Picker } from "./t3-picker.ts";
 import {
@@ -45,8 +44,75 @@ import { AgentMarksPopover } from "./agent-marks.ts";
 import type { MarkAction } from "./agent-marks.ts";
 import { NotebookEchoBar, proposalSig } from "./t3-notebook-ui.ts";
 
-export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPort): ReturnType<MountPanel> {
+/** A figure dragged from the Figures popover or a PDF page handle (the FIGURE_DRAG_MIME JSON), validated; null when malformed. */
+export function parseFigureDrag(raw: string): {
+  pageIndex: number;
+  pageLabel: string;
+  label: string;
+  caption?: string;
+  rect: readonly [number, number, number, number];
+} | null {
+  if (!raw) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object") return null;
+  const o = parsed as Record<string, unknown>;
+  if (typeof o.pageIndex !== "number" || !Number.isInteger(o.pageIndex) || o.pageIndex < 0) return null;
+  if (typeof o.pageLabel !== "string" || !o.pageLabel) return null;
+  if (typeof o.label !== "string" || !o.label) return null;
+  if (o.caption !== undefined && typeof o.caption !== "string") return null;
+  if (
+    !Array.isArray(o.rect) ||
+    o.rect.length !== 4 ||
+    !o.rect.every((n) => typeof n === "number" && Number.isFinite(n))
+  ) {
+    return null;
+  }
+  const rect = o.rect as [number, number, number, number];
+  return {
+    pageIndex: o.pageIndex,
+    pageLabel: o.pageLabel,
+    label: o.label,
+    ...(o.caption !== undefined ? { caption: o.caption } : {}),
+    rect,
+  };
+}
+
+/** The open reader's page among the live chips (the reader chip, else any chip on a page), for the Figures popover. */
+export function readerPageOf(live: readonly ContextChip[]): { pageIndex?: number; pageLabel?: string; ref?: ContextChip["ref"] } | null {
+  const reader = live.find((c) => c.kind === "reader") ?? live.find((c) => c.ref.pageIndex !== undefined);
+  if (!reader) return null;
+  return {
+    ...(reader.ref.pageIndex !== undefined ? { pageIndex: reader.ref.pageIndex } : {}),
+    ...(reader.ref.pageLabel ? { pageLabel: reader.ref.pageLabel } : {}),
+    ref: reader.ref,
+  };
+}
+
+/**
+ * Run `fn` with `env` set to the window a panel was mounted in. `env` follows the last panel mounted in any window, and
+ * the parts of a panel add and remove their document listeners through it: without this, disposing the panel of one
+ * window would look for them in another's document.
+ */
+export function inWindow(doc: Document, win: typeof env.win, fn: () => void): void {
+  const before = { ...env };
+  Object.assign(env, { doc, win });
+  try { fn(); } finally { Object.assign(env, before); }
+}
+
+export interface ReadingOptions {
+  /** Opens the settings (shell.ts). Absent where there is nowhere to go: a locked build, or a bare mount. */
+  onSettings?: (() => void) | undefined;
+}
+
+/** `refresh`: settings were saved in this window (the host reports only what is saved elsewhere). */
+export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPort, opts: ReadingOptions = {}): ReturnType<MountPanel> & { refresh(): void } {
   initEnv(root);
+  const { doc, win } = env;
   setLanguage(resolveLanguage(host.getSettings().uiLanguage, host.locale()));
   let handle: PaperHandle | undefined;
   let view: ReadingView | undefined;
@@ -107,9 +173,12 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
     const paper = handle;
     const v = view;
     if (!paper || !v) return;
-    const persisted = chips.filter(
-      (c) => !(liveFigureChip && c.id === liveFigureChip.chip.id && !localAttachedChips.has(c.id)),
-    );
+    // Only what the user attached is saved with the draft. What Auto adds from the reader (a live selection, highlight,
+    // area or figure) is shown while it is live, but never written: turning Auto off must leave nothing of it behind.
+    const explicit = new Set<string>([...v.draft.chips.map((c) => c.id), ...localAttachedChips.keys()]);
+    const live = new Set<string>(host.currentContext().filter((c) => AUTO_ATTACH_KINDS.has(c.kind)).map((c) => c.id));
+    if (liveFigureChip) live.add(liveFigureChip.chip.id);
+    const persisted = chips.filter((c) => explicit.has(c.id) || !live.has(c.id));
     try {
       paper.draft({ revision: v.draft.revision + 1, text, chips: persisted });
     } catch (e) {
@@ -120,7 +189,8 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
   const AUTO_ATTACH_KINDS = new Set<ContextChip["kind"]>(["selection", "annotation", "area"]);
 
   function isAutoAttach(): boolean {
-    return !!host.getSettings().t3AutoAttach;
+    const s = host.getSettings();
+    return !!(s.autoAttach ?? s.t3AutoAttach);
   }
 
   function effectiveChips(): ContextChip[] {
@@ -159,43 +229,6 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
       localAttachedChips.delete(replaceId);
     }
     attachChips([chip]);
-  }
-
-  function parseFigureDrag(raw: string): {
-    pageIndex: number;
-    pageLabel: string;
-    label: string;
-    caption?: string;
-    rect: readonly [number, number, number, number];
-  } | null {
-    if (!raw) return null;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      return null;
-    }
-    if (!parsed || typeof parsed !== "object") return null;
-    const o = parsed as Record<string, unknown>;
-    if (typeof o.pageIndex !== "number" || !Number.isInteger(o.pageIndex) || o.pageIndex < 0) return null;
-    if (typeof o.pageLabel !== "string" || !o.pageLabel) return null;
-    if (typeof o.label !== "string" || !o.label) return null;
-    if (o.caption !== undefined && typeof o.caption !== "string") return null;
-    if (
-      !Array.isArray(o.rect) ||
-      o.rect.length !== 4 ||
-      !o.rect.every((n) => typeof n === "number" && Number.isFinite(n))
-    ) {
-      return null;
-    }
-    const rect = o.rect as [number, number, number, number];
-    return {
-      pageIndex: o.pageIndex,
-      pageLabel: o.pageLabel,
-      label: o.label,
-      ...(o.caption !== undefined ? { caption: o.caption } : {}),
-      rect,
-    };
   }
 
   function shortHash(text: string): string {
@@ -412,7 +445,7 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
 
   const header = new HeaderChrome({
     onClose: () =>
-      root.host.dispatchEvent(new env.win.CustomEvent("zmc-close", { bubbles: true, composed: true })),
+      root.host.dispatchEvent(new win.CustomEvent("zmc-close", { bubbles: true, composed: true })),
     onOpenT3: openT3,
     onOpenStatus: () => {
       if (!handle || view?.sync === "offline") reconnect();
@@ -424,6 +457,7 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
       agentMarksPopover.toggle(anchorEl);
     },
     onInspectOutgoing: inspectOutgoing,
+    onToggleSettings: opts.onSettings,
     onDraftNote: () =>
       prefill(
         "Draft a vault note for this paper (literature_note_v1 or idea_v1) grounded in our discussion and the paper's evidence, linking relevant existing notes in my vault.",
@@ -437,6 +471,7 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
   const connBanner = new ConnBanner({
     onRetryNow: reconnect,
     onOpenT3: openT3,
+    onSettings: opts.onSettings,
   });
 
   const filterBar = new FilterBar({
@@ -664,14 +699,7 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
   feed.setTopSlot(earlierBar);
 
   function currentReaderPage(): { pageIndex?: number; pageLabel?: string; ref?: ContextChip["ref"] } | null {
-    const live = host.currentContext();
-    const reader = live.find((c) => c.kind === "reader") ?? live.find((c) => c.ref.pageIndex !== undefined);
-    if (!reader) return null;
-    return {
-      ...(reader.ref.pageIndex !== undefined ? { pageIndex: reader.ref.pageIndex } : {}),
-      ...(reader.ref.pageLabel ? { pageLabel: reader.ref.pageLabel } : {}),
-      ref: reader.ref,
-    };
+    return readerPageOf(host.currentContext());
   }
 
   function applyChipCrop(chip: ContextChip, rect: NormRect): void {
@@ -805,7 +833,7 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
       "aria-pressed": "false",
       onclick: () => {
         const next = !isAutoAttach();
-        const p = host.setSettings({ t3AutoAttach: next });
+        const p = host.setSettings({ autoAttach: next, t3AutoAttach: next });
         syncAutoAttachButton();
         contextStrip.update(effectiveChips(), view?.paperKey, writtenMarkKeys());
         void Promise.resolve(p).then(
@@ -838,7 +866,7 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
     { type: "button", "aria-label": "Send", onclick: () => submit(true) },
     icon("send"),
   ) as HTMLButtonElement;
-  const statusDetail = h("span.stat__t", { style: "font-size:var(--fs-1);color:var(--ink-muted)" });
+  const statusDetail = h("span.stat__t", { style: "flex:99 1 0;min-width:0;text-align:right;font-size:var(--fs-1);color:var(--ink-muted)" });
   const toolsRow = h(
     "div.ctools",
     null,
@@ -890,7 +918,8 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
 
   const look = new Look(app, host);
   look.apply();
-  root.append(h("style", { text: STYLES }), app);
+  const styleEl = h("style", { text: STYLES });
+  root.append(styleEl, app);
 
   function uncertainId(): string | undefined {
     return [...(view?.meta.values() ?? [])].find((m) => m.pending === "uncertain")?.messageId;
@@ -1033,6 +1062,7 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
       reconciling: v.reconciling,
       detail: v.detail,
       runtimeMode: v.runtimeMode,
+      configuredRuntimeMode: v.configuredRuntimeMode,
       markCount: v.marks.length,
       canDraftNote: !!port.sendNoteToReview,
     });
@@ -1054,9 +1084,8 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
     figuresPopover.setAvailable(!!handle?.listFigures);
     earlierBar.hidden = !v.hasMoreHistory || !!activeFilter;
 
-    const warning =
-      v.runtimeMode && v.runtimeMode !== RUNTIME_MODE ? `Mode changed in T3 · ${v.runtimeMode}` : "";
-    statusDetail.textContent = statusDetail.title = v.detail || warning || v.blockedReason || "";
+    statusDetail.textContent = statusDetail.title =
+      v.detail || v.blockedReason || (v.runtimeMode ? `This thread: ${v.runtimeMode}` : "");
     syncSendButton();
 
     picker.update(v.providers, v.selected, lastTurnInstanceId(v));
@@ -1241,7 +1270,8 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
           });
           const retryBtn = h("button.btn.btn--sm", { type: "button", onclick: () => change() }, "Retry");
           feed.setEmpty(
-            h("div.empty.empty--reading", null, h("p.empty__hint", null, msg), retryBtn),
+            h("div.empty.empty--reading", null, h("p.empty__hint", null, msg), h("div.shell__acts", null, retryBtn,
+              opts.onSettings ? h("button.btn.btn--sm.btn--quiet", { type: "button", onclick: () => opts.onSettings?.() }, "Settings") : null)),
           );
         }
       });
@@ -1315,6 +1345,15 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
       })
     : undefined;
 
+  let seenImage = host.getSettings().appearance?.image;
+  const refresh = () => {
+    const image = host.getSettings().appearance?.image;
+    if (image !== seenImage) { seenImage = image; look.setImage(null); } else look.apply(); // a new picture is read again
+    feed.setOptions(host.getSettings());
+    syncAutoAttachButton();
+    contextStrip.update(effectiveChips(), view?.paperKey, writtenMarkKeys());
+  };
+
   const off = [
     unsubBg,
     unsubReveal,
@@ -1325,31 +1364,32 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
     host.onThemeChange(() => {
       app.dataset.theme = host.theme();
     }),
-    host.onSettingsChange(() => {
-      look.apply();
-      feed.setOptions(host.getSettings());
-      syncAutoAttachButton();
-      contextStrip.update(effectiveChips(), view?.paperKey, writtenMarkKeys());
-    }),
+    host.onSettingsChange(refresh),
   ];
   feed.setOptions(host.getSettings());
   syncAutoAttachButton();
   change();
 
   return {
+    refresh,
     focusComposer: () => input.focus(),
     runPrompt: () => input.focus(),
     dispose() {
-      for (const dispose of off) dispose();
-      header.dispose();
-      agentMarksPopover.dispose();
-      bgRail.dispose();
-      connBanner.dispose();
-      contextStrip.dispose();
-      figuresPopover.dispose();
-      picker.dispose();
-      detach();
-      root.replaceChildren();
+      inWindow(doc, win, () => {
+        for (const dispose of off) dispose();
+        closeModals(app);
+        header.dispose();
+        agentMarksPopover.dispose();
+        bgRail.dispose();
+        connBanner.dispose();
+        contextStrip.dispose();
+        figuresPopover.dispose();
+        picker.dispose();
+        detach();
+      });
+      // Only what is ours: the shell's settings may lie over it.
+      styleEl.remove();
+      app.remove();
     },
   };
 }
