@@ -1,8 +1,8 @@
-// plugin/src/t3/contracts.ts — CONTRACT v1, frozen 2026-12-19. Additive changes only (bump + announce).
+// plugin/src/t3/contracts.ts — CONTRACT v2 adds optional assistant visuals. Additive changes only.
 // No Node, Zotero or DOM globals. Everything crossing the UI boundary is readonly and immutable.
-import type { ChatEvent, ChipSummary, ContextChip, ZoteroRef } from "../types.ts";
+import type { ChatEvent, ChipSummary, ContextChip, T3RuntimeMode, ZoteroRef } from "../types.ts";
 
-export const CONTRACT_VERSION = 1 as const;
+export const CONTRACT_VERSION = 2 as const;
 
 /** `${libraryID}:${bibliographic parent itemKey}`; a standalone PDF uses its own key until reparented. */
 export type PaperKey = `${number}:${string}`;
@@ -25,6 +25,7 @@ export interface ProviderChoice {
   readonly label: string;
   readonly available: boolean;
   readonly unavailableReason?: string;
+  readonly supportedRuntimeModes?: readonly string[];
   readonly models: readonly {
     readonly slug: string;
     readonly name: string;
@@ -62,6 +63,16 @@ export interface AttachmentImage {
   readonly mime: "image/png" | "image/jpeg" | "image/webp";
   readonly data: string;
 }
+
+export interface Visual {
+  readonly attachmentId: string;
+  readonly title: string;
+  /** Only a completed T3 html_render has a height. */
+  readonly height?: number;
+}
+export type VisualRef = { readonly attachmentId: string } | { readonly path: string };
+/** Raster images are base64. SVG text goes through the diagram sanitizer, HTML into a sandboxed frame. */
+export type VisualData = AttachmentImage | { readonly mime: "text/html" | "image/svg+xml"; readonly data: string };
 
 export interface FigureCandidate {
   readonly id: string;
@@ -118,6 +129,7 @@ export interface NotebookSendResult {
 
 /** Sidecar for one ChatEvent; keyed in ReadingView.meta by the event's `id` (user, tool, permission) or `turn` (others). */
 export interface RowMeta {
+  readonly visuals?: readonly Visual[];
   readonly key: RowKey;
   readonly at: string; // UTC ISO
   readonly origin: "zotero" | "elsewhere";
@@ -259,8 +271,9 @@ export interface ReadingView {
   readonly detail?: string;
   readonly canSend: boolean;
   readonly blockedReason?: string; // "Agent is working", "Offline — draft saved", "Thread archived in T3", …
-  readonly runtimeMode: string | null; // read-only display
+  readonly runtimeMode: string | null;
   readonly configuredRuntimeMode?: string;
+  readonly canSetRuntimeMode?: boolean;
   readonly draft: Draft;
   readonly events: readonly ChatEvent[];
   readonly meta: ReadonlyMap<string, RowMeta>;
@@ -327,6 +340,7 @@ export interface PaperHandle {
   retryDelivery(messageId: string): Promise<void>;
   abandon(messageId: string): Promise<void>;
   select(target: Target): Promise<void>;
+  setRuntimeMode?(mode: T3RuntimeMode): Promise<void>;
   interrupt(runId: string): Promise<void>;
   respond(requestId: string, answer: Answer): Promise<void>;
   earlier(): Promise<void>;
@@ -338,6 +352,7 @@ export interface PaperHandle {
   correct(edge: { readonly originalKey: RowKey; readonly revisionKey: RowKey }, on: boolean): Promise<void>;
   marks(action: "accept" | "dismiss" | "undo" | "flash", ids: readonly string[]): Promise<MarkResult>;
   agentFilter(on: boolean): Promise<void>;
+  loadVisual?(ref: VisualRef): Promise<VisualData | null>;
   loadAttachment?(ref: {
     readonly messageId?: string;
     readonly slot?: number;

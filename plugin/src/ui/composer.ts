@@ -111,7 +111,7 @@ export class Composer {
       h("button.chip__btn", { type: "button", "aria-label": t("common.dismiss"), title: t("common.dismiss"), onclick: () => { this.noteDismissed = true; this.longNote.hidden = true; } }, icon("close")));
 
     if (opts.onToggleAutoAttach) {
-      this.autoBtn = h("button.cauto", { type: "button", "aria-pressed": "false", onclick: () => { opts.onToggleAutoAttach?.(); this.syncAuto(); } }, icon("link"), h("span.cauto__t", null, "Auto")) as HTMLButtonElement;
+      this.autoBtn = h("button.cauto", { type: "button", "aria-label": "Automatically attach PDF selections", "aria-pressed": "false", onclick: () => { opts.onToggleAutoAttach?.(); this.syncAuto(); } }, icon("link"), h("span.cauto__t", null, "Attach selections")) as HTMLButtonElement;
       this.syncAuto();
     }
     if (opts.figures) this.figPop = new T3FiguresPopover(this.el, opts.figures);

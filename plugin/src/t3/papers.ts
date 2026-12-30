@@ -1,4 +1,4 @@
-import type { ChipSummary } from "../types.ts";
+import type { ChipSummary, T3RuntimeMode } from "../types.ts";
 import type { Journal, SavedAnchor } from "./marks.ts";
 import type { AttachmentImage, Correction, Draft, PaperKey, Target, OmittedAttachment } from "./contracts.ts";
 import { type T3RuntimeConfig, absolutePath, check, fault, uuid, pngFile, type Attachment, type Args } from "./wire.ts";
@@ -60,6 +60,7 @@ export interface Paper {
   pending: Pending | null;
   sent: Record<string, Sent>;
   selected?: Target;
+  launchMode?: T3RuntimeMode;
   responses?: string[];
   handoffs?: Record<string, Handoff>;
   anchors?: readonly SavedAnchor[];

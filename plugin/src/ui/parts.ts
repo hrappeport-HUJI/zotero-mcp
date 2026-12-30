@@ -1,7 +1,7 @@
 // The pieces inside one assistant message: text, thinking, tool steps, plan, permission. Each is a small view
 // with `update(seg, ctx)`, patched in place as events arrive.
 import type { NoteRequest, PermissionOption, SavedNote, ToolKind, ZoteroRef } from "../types.ts";
-import type { Answer, RequestCard } from "../t3/contracts.ts";
+import type { Answer, RequestCard, Visual } from "../t3/contracts.ts";
 import type { AssistantMessage, Block, PlanEntry } from "./transcript.ts";
 import { MdView, pretty } from "./mdview.ts";
 import { h, icon, setKids, unwrapTicks } from "./dom.ts";
@@ -31,6 +31,7 @@ export interface MsgActions {
 
 type Of<T extends Block["type"]> = Extract<Block, { type: T }>;
 type Seg =
+  | { kind: "visual"; visual: Visual }
   | { kind: "text"; block: Of<"text"> }
   | { kind: "thought"; block: Of<"thought"> }
   | { kind: "steps"; blocks: Of<"tool">[] }
@@ -39,7 +40,8 @@ type Seg =
   | { kind: "t3req"; block: Of<"tool"> | Of<"permission">; card: RequestCard };
 
 /** Blocks to segments: consecutive tool calls become one group. */
-export function toSegs(blocks: readonly Block[], showThinking = true, requestForBlock?: (blockId: string) => RequestCard | undefined): Seg[] {
+export function toSegs(blocks: readonly Block[], showThinking = true, requestForBlock?: (blockId: string) => RequestCard | undefined,
+  visualForBlock?: (blockId: string) => Visual | undefined): Seg[] {
   const out: Seg[] = [];
   for (const b of blocks) {
     switch (b.type) {
@@ -53,6 +55,8 @@ export function toSegs(blocks: readonly Block[], showThinking = true, requestFor
         break;
       }
       case "tool": {
+        const visual = visualForBlock?.(b.id);
+        if (visual) { out.push({ kind: "visual", visual }); break; }
         const card = requestForBlock?.(b.id);
         if (card) {
           out.push({ kind: "t3req", block: b, card });
@@ -95,9 +99,9 @@ const TOOL_ICON: Record<ToolKind, IconName> = {
 /** This block is the one still being written. */
 const streaming = (c: Ctx, b: Block) => c.live && c.msg.blocks[c.msg.blocks.length - 1] === b;
 
-export function textSeg(ctx: Ctx): SegView {
+export function textSeg(ctx: Ctx, localImage?: ConstructorParameters<typeof MdView>[0]["localImage"]): SegView {
   const a = ctx.actions;
-  const md = new MdView({ open: (href) => a.open(href), saveFile: (n, d, m) => a.saveFile(n, d, m), saveNote: (n) => a.saveNote(n) });
+  const md = new MdView({ localImage, open: (href) => a.open(href), saveFile: (n, d, m) => a.saveFile(n, d, m), saveNote: (n) => a.saveNote(n) });
   return { kind: "text", el: md.el, update(s, c) { if (s.kind === "text") md.set(s.block.text, streaming(c, s.block)); } };
 }
 

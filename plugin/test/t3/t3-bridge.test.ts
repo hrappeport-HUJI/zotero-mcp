@@ -32,6 +32,7 @@ function harness(failure = "", discovery = false) {
   let intervals = 0;
   const exits: number[] = [];
   const proc = Object.assign(new EventEmitter(), { argv: discovery ? ["--discover"] : [], stdin, stdout,
+    getuid: () => 501,
     stderr: { write() {} }, exit: (code: number) => exits.push(code) });
   const sent: any[] = [],
     lines: any[] = [],
@@ -122,6 +123,7 @@ function harness(failure = "", discovery = false) {
                   installed: true,
                   status: "ready",
                   auth: { status: "authenticated" },
+                  supportedRuntimeModes: failure === "ask-only" ? ["approval-required"] : undefined,
                   models: [
                     {
                       name: "A",
@@ -156,7 +158,13 @@ function harness(failure = "", discovery = false) {
   });
   const fake = {
     "node:fs": {
-      realpathSync: (p: string) => (failure === "symlink" ? "/wrong" : p),
+      constants: { O_RDONLY: 0, O_NOFOLLOW: 1, O_NONBLOCK: 2 },
+      openSync: () => 22,
+      closeSync: () => {},
+      fstatSync: () => ({ isFile: () => true, size: failure === "large-local" ? 16 * 1024 * 1024 : 8,
+        uid: failure === "other-owner" ? 502 : 501, nlink: failure === "hardlink" ? 2 : 1 }),
+      readSync: (_fd: number, b: Buffer) => b.write(failure === "bad-local" ? "0000000000000000" : "89504e470d0a1a0a", "hex"),
+      realpathSync: (p: string) => (failure === "symlink" ? "/wrong" : p === "/tmp" ? "/private/tmp" : p),
       lstatSync: () => ({ isFile: () => true, size: 3 }),
       readFileSync: (path: string) =>
         path.startsWith(PIN.pendingDir + "/")
@@ -216,6 +224,7 @@ function harness(failure = "", discovery = false) {
         assert.equal(new URL(url).origin, "http://127.0.0.1:3773");
         downloads++;
         if (failure === "missing" || (failure === "expired-asset" && downloads === 1)) return new Response("", { status: 404 });
+        if (failure === "html") return new Response("<p>Chart</p>", { headers: { "Content-Type": "text/html; charset=utf-8" } });
         const headers = new Headers({ "Content-Type": failure === "mime" ? "image/svg+xml" : "image/png; charset=utf-8" });
         if (failure === "length") headers.set("Content-Length", String(16 * 1024 * 1024));
         return new Response(failure === "size" ? new Uint8Array(15 * 1024 * 1024 + 1) : "png", { headers });
@@ -456,6 +465,41 @@ test("successful launch and dispatch release upload ownership until journal reco
   }
 });
 
+test("chat permissions respect the provider, trial lock and current state of this thread", async () => {
+  for (const failure of ["", "ask-only"]) {
+    const h = harness(failure);
+    await h.call("hello", PIN);
+    const p = h.snapshot.projection;
+    Object.assign(p.thread, { runtimeMode: "approval-required" });
+    Object.assign(p, { runs: [] });
+    const common = { threadId, commandId: crypto.randomUUID() };
+    const opts = { ...common, type: "thread.runtime-mode.set", runtimeMode: "auto", expected: "approval-required" };
+    const launch = { ...common, projectId: PIN.projectId, title: "Paper", modelSelection: p.thread.modelSelection,
+      initialMessage: { messageId: crypto.randomUUID(), text: "Hi", attachments: [] } };
+    for (const runtimeMode of ["full-access", "unknown", null]) {
+      assert.equal((await h.call("dispatch", { ...opts, runtimeMode })).ok, false);
+      assert.equal((await h.call("launch", { ...launch, runtimeMode })).ok, false);
+    }
+    assert.equal((await h.call("dispatch", { ...opts, expected: "auto" })).ok, false);
+    for (const state of [{ runs: [{ status: "running" }] }, { runs: [{ status: "queued" }] },
+      { runs: [], runtimeRequests: [{ status: "pending" }] }]) {
+      Object.assign(p, state);
+      assert.equal((await h.call("dispatch", opts)).ok, false);
+    }
+    Object.assign(p, { runtimeRequests: [] });
+    Object.assign(p.thread, { archivedAt: "yesterday" });
+    assert.equal((await h.call("dispatch", opts)).ok, false);
+    Object.assign(p.thread, { archivedAt: null });
+    assert(!h.sent.some(f => f.tag === "orchestration.dispatchCommand" || f.tag === "orchestration.launchThread"));
+    const allowed = T3_PROFILE === "main" && !failure;
+    assert.equal((await h.call("dispatch", opts)).ok, allowed);
+    if (allowed) assert.deepEqual(h.sent.at(-1).payload, { ...common, type: opts.type, runtimeMode: "auto" });
+    assert.equal((await h.call("launch", { ...launch, runtimeMode: "auto-accept-edits" })).ok, allowed);
+    if (allowed) assert.equal(h.sent.at(-1).payload.runtimeMode, "auto-accept-edits");
+    await h.call("close");
+  }
+});
+
 test("hello negotiates context and both send operations forward only referenced, bounded records", async () => {
   const h = harness();
   assert.equal((await h.call("hello", PIN)).result.inlineMessageContext, true);
@@ -509,6 +553,62 @@ test("context validation counts serialized UTF-8 bytes and skips unmatched brack
 });
 
 const imageArgs = { threadId, attachmentId: "sent-image", fileName: "figure.png", mimeType: "image/png" };
+test("only same-thread render outputs can request an HTML attachment, with server metadata", async () => {
+  const h = harness("html");
+  await h.call("hello", PIN);
+  const row = (id: string, toolName = "t3-code.html_render", sourceThreadId = threadId as string) => ({
+    sourceThreadId, item: { type: "dynamic_tool", status: "completed", toolName,
+      output: { htmlRender: { attachmentId: threadId + "-" + id + "-html", title: "Test / figure", height: 260 } } },
+  });
+  h.snapshot.projection.visibleTurnItems.push(row("ok"), row("preview", "t3-code.html_preview"), row("foreign", undefined, "elsewhere"));
+  const visual = (id: string) => h.call("visual", { threadId, attachmentId: threadId + "-" + id + "-html", fileName: "evil", mimeType: "image/png" });
+  assert.deepEqual((await visual("ok")).result, { mime: "text/html", data: "<p>Chart</p>" });
+  for (const id of ["preview", "foreign", "missing"]) assert.equal((await visual(id)).ok, false);
+  assert.deepEqual(h.sent.filter(f => f.tag === "assets.createUrl").map(f => f.payload.resource), [
+    { _tag: "attachment", attachmentId: threadId + "-ok-html", fileName: "Test   figure.html", mimeType: "text/html", disposition: "inline" },
+  ]);
+  assert(!JSON.stringify(h.lines).includes("private-token"));
+  await h.call("close");
+});
+
+test("temporary PNG previews are limited to the user's own files embedded in this chat", async () => {
+  for (const failure of ["", "symlink", "bad-local", "large-local", "other-owner", "hardlink"]) {
+    const h = harness(failure);
+    await h.call("hello", PIN);
+    const pngs = ["/private/tmp/chat-png-test-1230.png", "/tmp/plot.png"];
+    const blocked = ["/private/tmp/plot.svg", "/tmp/.secret/plot.png", "/private/tmp-other/plot.png"];
+    h.snapshot.projection.visibleTurnItems.push({ sourceThreadId: threadId, item: {
+      type: "assistant_message", text: [...pngs, ...blocked].map(p => `![test](${p})`).join("\n"),
+    } });
+    for (const path of [...pngs, ...blocked, "/tmp/unreferenced.png"])
+      assert.equal((await h.call("visual", { threadId, path })).ok, !failure && T3_PROFILE === "main" && pngs.includes(path), path);
+    await h.call("close");
+  }
+});
+test("project and Codex pictures must be embedded by the assistant and contain real image bytes", async () => {
+  const path = PIN.workspaceRoot + "/figure 1.png";
+  const generated = PIN.home + "/.codex-t3/generated_images/session/plot.png";
+  const blocked = ["/private/other.png", PIN.workspaceRoot + "-other/file.png", PIN.workspaceRoot + "/.hidden/file.png",
+    PIN.workspaceRoot + "/../outside.png", PIN.workspaceRoot + "/file.txt", PIN.home + "/.codex-t3/private.png"];
+  for (const failure of ["", "symlink", "bad-local", "large-local"]) {
+    const h = harness(failure);
+    await h.call("hello", PIN);
+    const pic = (path: string) => h.call("visual", { threadId, path });
+    const userPath = PIN.workspaceRoot + "/user.png";
+    h.snapshot.projection.visibleTurnItems.push(
+      { sourceThreadId: threadId, item: { type: "user_message", text: `![alt](${userPath})` } },
+      { sourceThreadId: threadId, item: { type: "assistant_message", text: [path, generated, ...blocked].map(p => `![](<${p}>)`).join("\n") } },
+    );
+    if (failure) assert.equal((await pic(path)).ok, false);
+    else {
+      assert.deepEqual((await pic(path)).result, { mime: "image/png", data: "iVBORw0KGgo=" });
+      assert.equal((await pic(generated)).ok, T3_PROFILE === "main");
+      for (const p of [...blocked, userPath, PIN.workspaceRoot + "/unused.png"]) assert.equal((await pic(p)).ok, false, p);
+    }
+    assert(!h.sent.some(f => f.tag === "assets.createUrl"));
+    await h.call("close");
+  }
+});
 test("live message and turn-item attachments are available without another snapshot, scoped to their source", async () => {
   const h = harness();
   await h.call("hello", PIN);

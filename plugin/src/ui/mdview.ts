@@ -12,6 +12,7 @@ import { t } from "../i18n.ts";
 /** `open` gets a link or citation chip that was clicked (http(s) or zotero: only ever reaches it); `saveFile` is the host's file picker
  *  (diagram export), `saveNote` the host's note writer (a diagram's "Add to a note"). */
 interface MdHooks {
+  localImage?(path: string, alt: string, svg: (text: string) => HTMLElement): HTMLElement;
   open(href: string): void;
   saveFile?(name: string, data: Uint8Array | string, mime: string): Promise<string | null>;
   saveNote?(note: NoteRequest): Promise<SavedNote>;
@@ -166,6 +167,8 @@ function toDom(node: MdNode, rc: RenderCtx): Node {
   if (typeof node === "string") return env.doc.createTextNode(node);
   const { tag, attrs = {}, kids = [] } = node;
   const sub = (n: MdNode) => toDom(n, rc);
+  if (node.localImage && rc.hooks.localImage)
+    return rc.hooks.localImage(node.localImage, textOf(node), src => diagram(src, true, rc, "svg"));
   switch (tag) {
     case "codeblock": return codeBlock(textOf(node), attrs.lang);
     case "diagram": return diagram(textOf(node), attrs.open !== "1", rc, attrs.lang === "mermaid" ? "mermaid" : "svg");

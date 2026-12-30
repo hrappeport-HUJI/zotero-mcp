@@ -570,6 +570,7 @@ test("setting T3 up in the ACP panel's settings: nothing half-done is saved, the
   assert.ok(p.has("Running, choose a project"));
   assert.equal(p.useDisabled(), true);
   assert.deepEqual(p.options("New papers"), ["Ask before acting", "Auto-accept edits", "Auto"]);
+  assert.equal(p.chosen("New papers"), "Auto");
   assert.equal(p.has("Chat folder"), false);
   assert.equal(p.has("Sign-in"), false);
   assert.ok(p.has("Translate runs on Claude Code, not T3"));
@@ -731,6 +732,7 @@ test("the status follows the saved project, saved here or elsewhere, without rea
   p.button("Use T3 Code").click();
   await settle();
   assert.ok(p.has("Ready · Literature"));
+  assert.equal(p.host.getSettings().t3?.runtimeMode, "auto");
   assert.equal(p.has("Running, choose a project"), false);
 
   p.host.sim.setSettingsElsewhere({ t3: { ...p.host.getSettings().t3!, projectId: "p-thesis", projectName: "Thesis", workspaceRoot: "/Users/you/Documents/Thesis" } });
@@ -859,6 +861,7 @@ test("welcome: T3 is listed but never picked by itself; chosen, its card stands 
   p.button("Use T3 Code").click();
   await settle();
   assert.equal(p.mode(), "acp", "the welcome is left only by the user");
+  assert.equal(p.host.getSettings().t3?.runtimeMode, "auto");
   assert.equal(start().disabled, false, "no ACP agent is needed");
   start().click();
   await settle();

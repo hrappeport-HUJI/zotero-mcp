@@ -83,5 +83,6 @@ const catalogs = {
 await build({ ...common, define, plugins: dev ? [] : [catalogs], entryPoints: [join(root, "src", "zotero", "panel.ts")], outfile: join(out, "panel.js"), globalName: "ZoteroChatPanel" });
 
 const xpi = join(root, "dist", `${addon.slug}.xpi`);
-execFileSync("zip", ["-9", "-q", "-r", xpi, "."], { cwd: out });
+// Ship only file entries, without host UID/GID and extra timestamps.
+execFileSync("zip", ["-9", "-q", "-X", "-D", "-r", xpi, "."], { cwd: out });
 console.log(`built ${xpi} (${t3Config ? "isolated Trial" : "universal"})`);

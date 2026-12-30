@@ -11,6 +11,7 @@ import type {
   NotebookNoteProposal,
   NotebookSendResult,
   OmittedAttachment,
+  PaperHandle,
   ProviderChoice,
   RequestCard,
   RowKey,
@@ -38,6 +39,7 @@ import { InlineMarksCard } from "./agent-marks.ts";
 import type { MarkAction } from "./agent-marks.ts";
 import { InlineNoteCard, proposalSig } from "./t3-notebook-ui.ts";
 import { formatPageBadge, hasGenuinePdfRef, openLightbox, openReadOnlyModal } from "./t3-lightbox.ts";
+import { inlineVisual, visualSeg } from "./t3-visual.ts";
 
 export type { MsgActions };
 
@@ -51,6 +53,7 @@ export interface ReadingFeedHooks {
 type ThumbHooks = Pick<T3FeedHooks, "loadAttachment" | "lightboxRoot" | "sync">;
 
 export interface T3FeedHooks {
+  loadVisual?: PaperHandle["loadVisual"];
   meta(id: string): RowMeta | undefined;
   request(requestId: string): RequestCard | undefined;
   omittedCount(handoffId: string): number;
@@ -315,7 +318,9 @@ class AssistantView {
     reqForBlock: ((blockId: string) => RequestCard | undefined) | undefined,
     t3: T3FeedHooks | null,
   ): void {
-    const segs = toSegs(msg.blocks, this.flags.showThinking, reqForBlock);
+    const segs = toSegs(msg.blocks, this.flags.showThinking, reqForBlock, id => t3?.meta(id)?.visuals?.[0]);
+    // Text rows may carry native image attachments. Render tools already have their own segment above.
+    if (this.lastMeta?.messageId) for (const visual of this.lastMeta.visuals ?? []) segs.push({ kind: "visual", visual });
     segs.forEach((seg, i) => {
       let v = this.segs[i];
       if (v && v.kind !== seg.kind) { // a different kind at this position: replace it and everything after
@@ -323,7 +328,10 @@ class AssistantView {
         v = undefined;
       }
       if (!v) {
-        v = seg.kind === "text" ? textSeg(ctx)
+        v = seg.kind === "text" ? textSeg(ctx, t3?.loadVisual
+          ? (path, alt, svg) => inlineVisual(t3, { path }, alt || path.split("/").pop() || "Image", undefined, svg)
+          : undefined)
+          : seg.kind === "visual" ? visualSeg(t3!)
           : seg.kind === "thought" ? thoughtSeg()
           : seg.kind === "steps" ? stepsSeg()
           : seg.kind === "plan" ? planSeg()

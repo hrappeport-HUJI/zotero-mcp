@@ -151,6 +151,12 @@ class Server implements Transport {
       if (this.gate) await this.gate;
       if (this.fail === "before") throw offline();
       if (this.fail === "rejected") throw fault("conflict", "Rejected");
+      if (args.type === "thread.runtime-mode.set") {
+        const s = this.snapshots.get(threadId)!;
+        assert.equal(args.expected, s.projection.thread.runtimeMode);
+        s.projection.thread.runtimeMode = String(args.runtimeMode);
+        return { sequence: ++s.snapshotSequence };
+      }
       if (args.type === "thread.model-selection.set") {
         const s = this.snapshots.get(threadId)!;
         s.projection.thread.modelSelection = args.modelSelection as Target;
@@ -168,7 +174,7 @@ class Server implements Transport {
       const m = op === "launch" ? (args.initialMessage as Args) : args;
       if (op === "launch") {
         assert.equal(args.projectId, PIN.projectId);
-        assert.equal(args.runtimeMode, "approval-required");
+        assert.ok(args.runtimeMode === "approval-required" || (PIN.profile === "main" && args.runtimeMode === "auto"));
         this.snapshots.set(threadId, {
           snapshotSequence: 20,
           historyCursor: null,
@@ -179,7 +185,7 @@ class Server implements Transport {
               title: "A",
               projectId: PIN.projectId,
               modelSelection: target,
-              runtimeMode: "approval-required",
+              runtimeMode: String(args.runtimeMode),
             },
             messages: [],
             visibleTurnItems: [],
@@ -384,6 +390,41 @@ const bound = async () => {
   await until(() => view().canSend);
   return { io, server, port, handle, view, threadId, s: server.snapshots.get(threadId)! };
 };
+
+test("permissions stay with one paper before launch, after reconnect, and through changes in T3", async () => {
+  const io = new Memory(), server = new Server(), port = create(io, server);
+  const a = await open(port);
+  if (PIN.profile === "trial") {
+    assert.equal(a.handle.setRuntimeMode, undefined);
+    assert.equal(a.view().canSetRuntimeMode, false);
+    await port.close();
+    return;
+  }
+  await assert.rejects(a.handle.setRuntimeMode!("full-access"), { code: "invalid" });
+  await a.handle.setRuntimeMode!("auto");
+  assert.equal(a.view().configuredRuntimeMode, "auto");
+  assert.equal(server.calls.some(c => c.op === "launch" || c.op === "dispatch"), false);
+  const b = await open(port, { ...origin, itemKey: "JJ4IWYH8" });
+  assert.equal(b.view().configuredRuntimeMode, PIN.runtimeMode);
+  const { threadId } = await a.handle.send(intent);
+  await until(() => a.view().canSend);
+  assert.equal(a.view().runtimeMode, "auto");
+  await a.handle.setRuntimeMode!("auto-accept-edits");
+  await a.handle.reconnect();
+  await until(() => a.view().canSend);
+  assert.equal(a.view().runtimeMode, "auto-accept-edits");
+  assert.equal(b.view().configuredRuntimeMode, PIN.runtimeMode);
+  assert.equal(server.calls.filter(c => c.op === "launch").length, 1);
+  const s = server.snapshots.get(threadId)!;
+  s.projection.thread.runtimeMode = "approval-required";
+  s.projection.runs[0]!.status = "running";
+  event(threadId, server, { kind: "event", sequence: ++s.snapshotSequence, event: { type: "thread.runtime-mode-set" } });
+  await until(() => a.view().sync === "working");
+  assert.equal(a.view().runtimeMode, "approval-required");
+  assert.equal(a.view().canSetRuntimeMode, false);
+  await assert.rejects(a.handle.setRuntimeMode!("auto"), { code: "busy" });
+  await port.close();
+});
 
 test("default is first usable model, selecting prelaunch is local, switching in place clears incompatible options", async () => {
   const io = new Memory(),

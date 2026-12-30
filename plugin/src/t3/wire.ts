@@ -1,4 +1,4 @@
-import type { Target } from "./contracts.ts";
+import type { ProviderChoice, Target } from "./contracts.ts";
 import type { T3RuntimeMode, T3Settings, T3ProjectSummary } from "../types.ts";
 export type { T3RuntimeMode } from "../types.ts";
 
@@ -54,8 +54,14 @@ export function validateNotebookConfig(raw: unknown): T3NotebookConfig | null {
   }
   return nb;
 }
+export const chatMode = (value: unknown): value is Exclude<T3RuntimeMode, "full-access"> =>
+  value === "approval-required" || value === "auto-accept-edits" || value === "auto";
 function mode(value: unknown): asserts value is T3RuntimeMode {
-  check(typeof value === "string" && ["approval-required", "auto-accept-edits", "auto", "full-access"].includes(value));
+  check(chatMode(value) || value === "full-access");
+}
+export function forMode(providers: readonly ProviderChoice[], mode: string) {
+  return providers.map(p => p.available && p.supportedRuntimeModes && !p.supportedRuntimeModes.includes(mode)
+    ? { ...p, available: false, unavailableReason: "Permission mode unavailable" } : p);
 }
 function validProjectName(name: unknown): name is string {
   return typeof name === "string" && !!name.trim() && !/[\x00-\x1f\x7f-\x9f]/.test(name);
@@ -158,6 +164,7 @@ export const ops = [
   "upload",
   "discard",
   "asset",
+  "visual",
   "close",
 ] as const;
 export type Op = (typeof ops)[number];
