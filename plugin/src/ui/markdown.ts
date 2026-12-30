@@ -4,7 +4,7 @@
 //
 // Policy (the panel runs in a privileged window and the agent reads the web):
 //   links    http(s): and zotero: only; anything else renders as its plain text
-//   images   data:image/png|jpeg;base64 only; anything else renders as its alt text
+//   images   data:image/png|jpeg;base64 only. Local references stay inert unless resolved by the T3 bridge.
 //   raw HTML renders as escaped text (it is a text node, so there is nothing to escape), except the formatting
 //            subset Zotero notes have and markdown lacks: <u> <s> <del> <sub> <sup> <mark> and <span style="color: …;
 //            background-color: …"> with a palette name or a hex colour (FORMAT_TAGS); any other attribute is dropped
@@ -12,9 +12,10 @@
 import { Marked } from "marked";
 import type { Token, Tokens } from "marked";
 import type { Key } from "../i18n.ts";
+import { imagePath } from "../t3/visual.ts";
 
 export type MdNode = string | MdEl;
-export interface MdEl { tag: string; attrs?: Record<string, string>; kids?: MdNode[] }
+export interface MdEl { tag: string; attrs?: Record<string, string>; kids?: MdNode[]; localImage?: string }
 
 /** Element tags the tree may contain. `codeblock`, `math`, `cite`, `tablewrap`, `diagram`, `callout`, `calloutTitle`, `ref` are ours; the DOM builder knows them. */
 export const ALLOWED_TAGS: ReadonlySet<string> = new Set([
@@ -518,7 +519,9 @@ function inlineRaw(tokens: Token[] | undefined, depth: number): MdNode[] {
       case "image": {
         const i = t as Tokens.Image;
         const src = safeImageSrc(i.href);
+        const path = imagePath(i.href);
         if (src) out.push(el("img", undefined, { src, alt: i.text || "" }));
+        else if (path) out.push({ tag: "span", kids: [i.text || ""], localImage: path });
         else out.push(i.text || "");
         break;
       }

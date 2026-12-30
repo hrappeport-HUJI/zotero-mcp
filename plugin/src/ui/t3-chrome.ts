@@ -49,7 +49,7 @@ const SYNC_TIP: Record<Sync, string> = {
 };
 
 const modeNote = (p: Pick<HeaderProps, "runtimeMode" | "configuredRuntimeMode">): string =>
-  p.runtimeMode ? `This thread: ${p.runtimeMode}` : p.configuredRuntimeMode ? `New papers: ${p.configuredRuntimeMode}` : "";
+  p.runtimeMode ? `This thread: ${p.runtimeMode}` : p.configuredRuntimeMode ? `This chat · ${p.configuredRuntimeMode}` : "";
 
 export class HeaderChrome {
   readonly el: HTMLElement;

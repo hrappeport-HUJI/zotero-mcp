@@ -96,6 +96,22 @@ test("all 27 variants and future items are inert, ordered, and replayable with s
   assert.deepEqual(replay(result.events), replay(repeated.events));
   assert.equal(replay(result.events).running, null);
 });
+test("completed T3 renders and assistant photos survive history replay without promoting previews or other threads", () => {
+  const render = row("dynamic_tool", 0);
+  const page = { attachmentId: "T-chart-html", title: "Growth", height: 654, heights: [[320, 844], [640, 654]] };
+  Object.assign(render.item, { toolName: "t3-code.html_render", output: { htmlRender: page } });
+  const answer = row("assistant_message", 1);
+  answer.item.attachments = [{ type: "image", id: "photo", name: "Photo" }, { type: "file", id: "doc" }];
+  const result = project(PIN, snapshot([answer]), [{items: [render], hasMoreHistory: false, nextCursor: null}], blank());
+  assert.deepEqual(result.meta.get(rowKey(PIN, "T", render))?.visuals, [{ attachmentId: page.attachmentId, title: "Growth", height: 844 }]);
+  const turn = result.events.find(e => e.t === "text")!;
+  assert.deepEqual(result.meta.get(turn.turn)?.visuals, [{ attachmentId: "photo", title: "Photo" }]);
+  for (const patch of [{ status: "running" }, { toolName: "t3-code.html_preview" }, { toolName: "other" },
+    { outputIndicatesFailure: true }, { output: { htmlRender: { ...page, attachmentId: "different-thread-html" } } }]) {
+    const r = { ...render, item: { ...render.item, ...patch } };
+    assert.equal(project(PIN, snapshot([r]), [], blank()).meta.get(rowKey(PIN, "T", r))?.visuals, undefined);
+  }
+});
 test("history positions restart, overlapping live records win, distinct messages with equal text survive", () => {
   const first = row("user_message", 0),
     answer = row("assistant_message", 1);

@@ -17,7 +17,10 @@ import type {
   ReadingView,
 } from "./contracts.ts";
 import {
+  chatMode,
+  forMode,
   sameTarget,
+  type T3RuntimeMode,
   type Attachment,
   type MessageContext,
   type T3RuntimeConfig,
@@ -55,8 +58,9 @@ export const bridgeEnv = (home: string) => ({ HOME: absolutePath(home), PATH: "/
 
 async function spawnBridge(spawner: Spawner, files: Pick<Files, "atomic" | "read">, node: string, home: string, base: string, ...args: string[]) {
   const path = absolutePath(base) + "/t3-bridge/bridge-" + __T3_BRIDGE_HASH__ + ".cjs";
-  await files.atomic(path, __T3_BRIDGE_SOURCE__);
-  if ((await files.read(path)) !== __T3_BRIDGE_SOURCE__) throw offline();
+  const source = __T3_BRIDGE_SOURCE__;
+  await files.atomic(path, source);
+  if ((await files.read(path)) !== source) throw offline();
   return spawner.spawn(absolutePath(node), [path, ...args], { cwd: base, env: bridgeEnv(home) }).catch(() => { throw offline(); });
 }
 
@@ -102,7 +106,7 @@ export interface Transport {
   onLink?: (link: Link) => void;
   close(): Promise<void>;
 }
-export const deadline = (op: Op) => (["hello", "launch", "dispatch", "upload", "asset"].includes(op) ? 90000 : 45000);
+export const deadline = (op: Op) => (["hello", "launch", "dispatch", "upload", "asset", "visual"].includes(op) ? 90000 : 45000);
 type Call = { resolve: (value: unknown) => void; reject: (e: unknown) => void };
 export class Bridge implements Transport {
   inlineMessageContext = false;
@@ -386,15 +390,18 @@ class Controller {
     const { threadId, draft, pending } = this.paper;
     const state = this.reduced();
     const thread = this.base?.projection.thread;
-    const selected = thread?.modelSelection ?? this.paper.selected ?? currentTarget(this.providers);
+    const configuredRuntimeMode = this.config.profile === "main" && chatMode(this.paper.launchMode)
+      ? this.paper.launchMode : this.config.runtimeMode;
+    const providers = forMode(this.providers, thread?.runtimeMode ?? configuredRuntimeMode);
+    const selected = thread?.modelSelection ?? this.paper.selected ?? currentTarget(providers);
     const available =
       selected &&
-      this.providers.some(
+      providers.some(
         (p) => p.available && p.instanceId === selected.instanceId && p.models.some((m) => m.slug === selected.model),
       );
-    const blockedReason =
+    const busyReason =
       this.problem ||
-      (this.choosing ? "Updating provider" : undefined) ||
+      (this.choosing ? "Updating chat settings" : undefined) ||
       (this.rewinding ? "Rewinding conversation…" : undefined) ||
       (this.reconciling
         ? "Connecting to T3"
@@ -410,12 +417,12 @@ class Controller {
                 ? "Review the request"
                 : state.activeRunId
                   ? "Agent is working, wait or Stop"
-                  : !available
-                    ? "Provider unavailable"
-                    : undefined);
+                  : undefined);
+    const blockedReason = busyReason || (!available ? "Provider unavailable" : undefined);
     return {
       ...state,
-      configuredRuntimeMode: this.config.runtimeMode,
+      configuredRuntimeMode,
+      canSetRuntimeMode: this.config.profile === "main" && !busyReason && !!selected,
       paperKey: this.origin.key,
       paperTitle: this.origin.title,
       threadId,
@@ -427,7 +434,7 @@ class Controller {
       canSend: !blockedReason,
       blockedReason,
       draft,
-      providers: this.providers,
+      providers,
       selected,
       requests: state.requests.map((card) => {
         const reason = this.submitting.has(card.requestId)
@@ -668,6 +675,7 @@ class Controller {
           threadId,
           pending: null,
           selected: undefined,
+          launchMode: undefined,
           handoffs: restored(p, q),
           sent: {
             ...p.sent,
@@ -1058,7 +1066,7 @@ class Controller {
             title: origin.title.slice(0, 160),
             generateTitle: false,
             initialMessage: message,
-            runtimeMode: this.config.runtimeMode,
+            runtimeMode: v.configuredRuntimeMode,
             interactionMode: "default",
             workspaceStrategy: { type: "root" },
             modelSelection: v.selected,
@@ -1171,41 +1179,52 @@ class Controller {
       await this.deliver(q);
     }
   }
-  private async select(target: Target) {
+  private async select(choice: Target | T3RuntimeMode) {
     const v = this.view();
     if (this.choosing || this.rewinding || this.sending || this.paper.pending || v.activeRunId || v.sync === "approval" || v.reconciling)
-      throw error("busy", "Wait for the current turn before switching models");
+      throw error("busy", "Wait for the current turn before changing chat settings");
     if (this.problem || this.base?.projection.thread.archivedAt) throw stale();
-    const provider = this.providers.find((p) => p.available && p.instanceId === target.instanceId);
-    const model = provider?.models.find((m) => m.slug === target.model);
-    if (!provider || !model) throw error("invalid", "Provider or model unavailable");
-    const effort = target.options?.find((o) => o.id === model.effort?.id && model.effort.choices.some((c) => c.id === o.value));
-    const selected = { instanceId: provider.instanceId, model: model.slug, ...(effort ? { options: [effort] } : {}) };
-    if (sameTarget(selected, v.selected)) return;
+    let selected: Target | undefined;
+    if (typeof choice === "string") {
+      const provider = this.providers.find(p => p.available && p.instanceId === v.selected?.instanceId);
+      if (this.config.profile !== "main" || !chatMode(choice) || !provider ||
+          (provider.supportedRuntimeModes && !provider.supportedRuntimeModes.includes(choice)))
+        throw error("invalid", "Permission mode unavailable");
+      if (choice === (v.runtimeMode ?? v.configuredRuntimeMode)) return;
+    } else {
+      const provider = v.providers.find((p) => p.available && p.instanceId === choice.instanceId);
+      const model = provider?.models.find((m) => m.slug === choice.model);
+      if (!provider || !model) throw error("invalid", "Provider or model unavailable");
+      const effort = choice.options?.find((o) => o.id === model.effort?.id && model.effort.choices.some((c) => c.id === o.value));
+      selected = { instanceId: provider.instanceId, model: model.slug, ...(effort ? { options: [effort] } : {}) };
+      if (sameTarget(selected, v.selected)) return;
+    }
     this.choosing = true;
     this.publish();
     try {
       await this.serialize(async () => {
-        if (!v.threadId) {
-          await this.persist((p) => ({ ...p, selected }));
-          return;
-        }
         await this.host.validate();
         const current = this.view();
-        if (current.activeRunId || current.sync === "approval" || !sameTarget(current.selected, v.selected)) throw stale();
-        this.lastSelection = selected;
+        if (this.closed || this.problem || current.reconciling || current.threadId !== v.threadId || current.activeRunId ||
+            current.sync === "approval" || current.runtimeMode !== v.runtimeMode || !sameTarget(current.selected, v.selected)) throw stale();
+        if (!v.threadId) {
+          await this.persist((p) => typeof choice === "string" ? { ...p, launchMode: choice } : { ...p, selected });
+          return;
+        }
+        if (selected) this.lastSelection = selected;
         try {
           await this.remote.call("dispatch", {
-            type: "thread.model-selection.set",
             threadId: v.threadId,
             commandId: this.host.uuid(),
-            modelSelection: selected,
-            expected: v.selected,
+            ...(selected
+              ? { type: "thread.model-selection.set", modelSelection: selected, expected: v.selected }
+              : { type: "thread.runtime-mode.set", runtimeMode: choice, expected: v.runtimeMode }),
           });
         } finally {
           await this.refresh(this.generation);
         }
-        if (!sameTarget(selected, this.view().selected)) throw error("conflict", "Selection changed in T3");
+        if (selected ? !sameTarget(selected, this.view().selected) : choice !== this.view().runtimeMode)
+          throw error("conflict", "Chat settings changed in T3");
         this.info = undefined;
       });
     } finally {
@@ -1600,6 +1619,12 @@ class Controller {
         return { text: context ? text + "\n\nHidden context\n" + JSON.stringify(context, null, 2) : text, chips };
       }),
       send: (i) => act(() => this.send(origin, i)),
+      loadVisual: (ref) => act(async () => {
+        const threadId = this.paper.threadId;
+        if (!threadId) return null;
+        await this.host.validate();
+        return this.remote.call("visual", { ...ref, threadId });
+      }),
       loadAttachment: (ref) => act(async () => {
         await this.host.validate();
         return this.loadAttachment(ref);
@@ -1650,6 +1675,7 @@ class Controller {
           this.host.open(id);
         }),
       select: (target) => act(() => this.select(target)),
+      setRuntimeMode: this.config.profile === "main" ? (mode) => act(() => this.select(mode)) : undefined,
       respond: (id, value) => act(() => this.respond(id, value)),
       reattach: (ids) => act(() => this.serialize(() => this.reattach(ids))),
       dismissHandoff: (id) => act(() => this.serialize(() => this.dismissHandoff(id))),

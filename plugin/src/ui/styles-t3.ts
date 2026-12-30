@@ -4,6 +4,12 @@
 // .composer::before use backdrop-filter. Animations strictly use opacity / transform.
 // Floating popovers/modals: .mdd--t3, .hd__menu, .bg-rail__menu, .amarks-pop, .fig-pop, .handoff-pop, .t3-lb, .ro-modal
 export const T3_STYLES = `
+.zmc .t3visual { display: block; color: var(--ink-muted); font-size: var(--fs-1); overflow-wrap: anywhere; }
+.zmc .t3visual iframe { display: block; width: 100%; border: 0; border-radius: var(--r1); }
+.zmc .t3visual__caption { display: flex; align-items: center; justify-content: space-between; gap: var(--s2); }
+.zmc .t3visual__zoom { display: block; cursor: zoom-in; max-width: 100%; border: 0; padding: 0; background: transparent; }
+.zmc .t3visual__zoom img { display: block; max-width: 100%; height: auto; border-radius: var(--r1); }
+
 /* ---------- T3 design tokens ---------- */
 .zmc {
   --t3-sync: var(--ok);
@@ -678,7 +684,17 @@ export const T3_STYLES = `
 /* ---------- figures gallery popover ---------- */
 .zmc .ctools { flex-wrap: wrap; gap: 4px; }
 .zmc .ctools .pick--model { flex: 0 1 auto; min-width: 90px; }
-.zmc .ctools .stat__t { flex: 0 1 auto; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.zmc .ctools .stat__t { order: 10; flex-basis: 100%; white-space: normal; line-height: 1.3; }
+.zmc .ctools .stat__t:empty { display: none; }
+.zmc .chat-mode { position: relative; flex: none; font-size: var(--fs-1); gap: 4px; border-color: var(--rule); }
+.zmc .chat-mode svg { width: 12px; height: 12px; }
+.zmc .chat-mode__value { color: var(--ink); font-weight: 500; }
+.zmc .chat-mode select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+.zmc .chat-mode:focus-within { outline: 2px solid var(--focus); }
+.zmc .chat-mode:has(select:disabled) { opacity: .65; }
+.zmc .chat-mode select:disabled { cursor: default; }
+@container zmc (max-width: 570px) { .zmc .chat-mode__title { display: none; } }
+@container zmc (max-width: 490px) { .zmc .ctools:has(.chat-mode) .cauto__t { display: none; } }
 .zmc .fig-btn { flex: none; color: var(--ink-muted); }
 .zmc .fig-btn:hover { color: var(--ink); }
 .zmc .cauto {
@@ -866,7 +882,7 @@ export const T3_STYLES = `
 
 /* ---------- container-query narrow breakpoints ---------- */
 @container zmc (max-width: 380px) {
-  .zmc .ctools .stat__t { white-space: normal; line-height: 1.3; order: 10; flex-basis: 100%; }
+  .zmc .ctools:has(.chat-mode) .pick--model { flex: 1 1 90px; }
   .zmc .fig-pop__grid { grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); }
 }
 @container zmc (max-width: 360px) {

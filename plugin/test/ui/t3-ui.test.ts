@@ -513,6 +513,8 @@ async function mountTest(
     paperTitle?: string | null;
     acquireFailCount?: number;
     acquireError?: unknown;
+    loadVisual?: PaperHandle["loadVisual"];
+    setRuntimeMode?: PaperHandle["setRuntimeMode"];
   } = {},
 ) {
   const doc = new FakeDocument();
@@ -537,6 +539,8 @@ async function mountTest(
   };
 
   const handle: PaperHandle = {
+    loadVisual: opts.loadVisual,
+    setRuntimeMode: opts.setRuntimeMode,
     paperKey: initial.paperKey,
     watch(cb) {
       watchers.add(cb);
@@ -646,6 +650,62 @@ async function mountTest(
 }
 
 // ───────────────────────────── Tests ─────────────────────────────
+
+test("chat permissions follow T3 separately from automatic PDF attachments", async () => {
+  const updates: string[] = [];
+  const { root, push } = await mountTest(baseView({ runtimeMode: null, configuredRuntimeMode: "auto" }), {
+    setRuntimeMode: async mode => { updates.push(mode); },
+  });
+  assert.equal(root.querySelector(".cauto__t")!.textContent, "Attach selections");
+  const menu = root.querySelector(".chat-mode")!.querySelector("select")!;
+  assert.equal(menu.value, "auto");
+  menu.value = "approval-required";
+  menu.dispatchEvent(new FakeEvent("change"));
+  assert.deepEqual(updates, ["approval-required"]);
+  assert.equal(menu.value, "auto", "wait for the server before showing changed permissions");
+  push(baseView({ threadId: "t", sync: "synced", runtimeMode: "approval-required" }));
+  assert.equal(root.querySelector(".chat-mode__value")!.textContent, "Ask");
+  push(baseView({ threadId: "t", sync: "working", canSend: false, runtimeMode: "auto-accept-edits" }));
+  assert.equal(menu.disabled, true);
+  assert.equal(menu.value, "auto-accept-edits");
+  assert.equal(root.querySelector(".cauto")!.getAttribute("aria-pressed"), "false");
+});
+
+test("a render stays interactive across text updates, pictures open inline, and missing files can retry", async () => {
+  const base = { at: "2026-12-19T12:00:00Z", origin: "zotero" as const, anchorIds: [] };
+  const meta = new Map<string, RowMeta>([
+    ["chart", { ...base, key: "chart", visuals: [{ attachmentId: "chart-html", title: "Chart", height: 400 }] }],
+    ["turn", { ...base, key: "answer", messageId: "m", visuals: [{ attachmentId: "photo", title: "Attached" }] }],
+  ]);
+  const events: ChatEvent[] = [
+    { t: "turn_start", turn: "turn" },
+    { t: "tool", turn: "turn", id: "chart", title: "Render", kind: "other", status: "done" },
+    { t: "text", turn: "turn", delta: "![](</project/plot 1.png>)\n\n![missing](/project/gone.png) ![web](https://example.org/image.png)" },
+  ];
+  const initial = baseView({ events, meta, threadId: "t", sync: "synced" });
+  let requests = 0, tries = 0;
+  const { root, push } = await mountTest(initial, { loadVisual: async ref => {
+    if ("attachmentId" in ref && ref.attachmentId === "chart-html") {
+      requests++;
+      return { mime: "text/html", data: "<script>draw()</script>" };
+    }
+    if ("path" in ref && ref.path === "/project/gone.png") { tries++; return null; }
+    return { mime: "image/png", data: "aW1n" };
+  } });
+  const frame = root.querySelector("iframe")!;
+  assert.equal(frame.getAttribute("sandbox"), "allow-scripts");
+  assert.equal(frame.getAttribute("type"), "content");
+  assert.match(frame.getAttribute("srcdoc")!, /default-src 'none'.*<script>draw\(\)<\/script>/);
+  assert.equal(root.querySelectorAll(".t3visual__zoom").length, 2);
+  assert.equal(root.querySelectorAll("script").length, 0);
+  assert.equal(tries, 1);
+  assert.match(root.textContent, /missing · Preview unavailable/);
+  root.querySelectorAll(".t3visual").find(el => el.textContent.includes("missing"))!.querySelector("button")!.click();
+  assert.equal(tries, 2);
+  push({ ...initial, events: [...events, { t: "turn_end", turn: "turn", stop: "end_turn" }] });
+  assert.equal(root.querySelector("iframe"), frame);
+  assert.equal(requests, 1);
+});
 
 test("reading-only empty state, disabled Open in T3, slim 36px header with dot status and overflow menu", async () => {
   const { root, push } = await mountTest(baseView());

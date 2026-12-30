@@ -1,6 +1,7 @@
 // Fold visible rows only. Streaming changes replace their records without mutating prior views.
 import type { ChatEvent, ChipSummary, ToolKind } from "../types.ts";
 import { requestCard } from "./requests.ts";
+import { renderedPage } from "./visual.ts";
 import type { RequestCard, Decision, Attribution, RowMeta, Sync, Target } from "./contracts.ts";
 import { margins, stripMarksBlock, type MarginRow } from "./marks.ts";
 import { stripNoteBlock } from "./note-proposal.ts";
@@ -497,7 +498,13 @@ export function project(
         i.type === "user_message" && id && canRewind && !pending && !active && !approval
           ? rewindTarget(p, id)
           : null;
+      const page = r.sourceThreadId === p.thread.id ? renderedPage(p.thread.id, i) : undefined;
+      const pictures = i.type === "assistant_message" && r.sourceThreadId === p.thread.id && !streaming
+        ? (i.attachments?.length ? i.attachments as Attachment[] : message?.attachments ?? [])
+          .filter(a => a.type === "image").map(a => ({ attachmentId: a.id, title: a.name }))
+        : [];
       const m: RowMeta = {
+        ...(page ? { visuals: [page] } : pictures.length ? { visuals: pictures } : {}),
         handoffId: i.type === "handoff" || divider ? handoffId : undefined,
         sentContext: i.type === "user_message" ? formatContext(nonemptyContext(i.context) ?? message?.context, local) : undefined,
         marksPendingStream: stripped?.hasIncompleteBlock || undefined,

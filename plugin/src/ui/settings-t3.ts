@@ -15,10 +15,10 @@ export const t3TranslateNote = (agent: string): string => `Translate runs on ${a
 const LOCKED_NOTE = "This Trial build is locked to its T3 Code trial project. The agent and the project can't be changed here.";
 
 /** Full access is left out on purpose: it is only ever set in T3 Code itself, per thread. */
-const MODES: { id: T3RuntimeMode; label: string }[] = [
-  { id: "approval-required", label: "Ask before acting" },
-  { id: "auto-accept-edits", label: "Auto-accept edits" },
-  { id: "auto", label: "Auto" },
+export const MODES: { id: T3RuntimeMode; label: string; short: string }[] = [
+  { id: "approval-required", label: "Ask before acting", short: "Ask" },
+  { id: "auto-accept-edits", label: "Auto-accept edits", short: "Auto-edit" },
+  { id: "auto", label: "Auto", short: "Auto" },
 ];
 
 export function t3StatusText(s: T3Status): string {
@@ -110,7 +110,7 @@ export function t3Choice(host: Pick<SettingsHost, "getSettings" | "setSettings" 
     return [draft.projectId, s?.projectId, found.suggestedProjectId].find(has) ?? "";
   }
   function mode(): T3RuntimeMode {
-    const m = draft.mode ?? saved()?.runtimeMode;
+    const m = draft.mode ?? saved()?.runtimeMode ?? "auto";
     return MODES.find((x) => x.id === m)?.id ?? "approval-required";
   }
   const vault = () => draft.vault ?? saved()?.notebookRoot ?? "";
@@ -216,7 +216,7 @@ export function t3Choice(host: Pick<SettingsHost, "getSettings" | "setSettings" 
       status?.state === "not-running" && s ? hint("Your saved project is kept. T3 Code has to be running to chat.") : null,
       projectField(),
       selectField("New papers", MODES, mode(), (v) => { draft.mode = v as T3RuntimeMode; o.rerender(); }),
-      hint("Applies to new papers. Some providers may not support every mode."),
+      hint("Use the shield in a chat to change its permissions. Auto can still ask about higher-risk actions."),
       s?.runtimeMode === "full-access" && !draft.mode ? hint("Full access was saved before and isn't offered here. Saving changes it to Ask before acting.") : null,
       vaultField(),
       saveError ? alert(saveError, "") : null,

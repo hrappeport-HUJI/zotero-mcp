@@ -2,9 +2,10 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { once } from "node:events";
-import { readFileSync, lstatSync, realpathSync } from "node:fs";
+import { readFileSync, lstatSync, realpathSync, openSync, closeSync, constants, fstatSync, readSync } from "node:fs";
+import { imagePath, renderedPage } from "./visual.ts";
 import { codeFences, contextFits, sameTarget, MAX_LINE, T3_TRIAL_LOCKED, TRIAL_BUILD_CONFIG, validateBridgeConfig, validateEnvironment, absolutePath, runtimeOrigin, projectSummary, type T3BridgeConfig, check, encode, fault, offline, request, uuid } from "./wire.ts";
-import type { Args, Attachment, Fault, MessageContext, Reply, Request } from "./wire.ts";
+import { chatMode, forMode, type Args, type Attachment, type Fault, type MessageContext, type Reply, type Request } from "./wire.ts";
 import { requestCard, response } from "./requests.ts";
 import type { Answer, ProviderChoice, Target } from "./contracts.ts";
 
@@ -72,19 +73,16 @@ function providers(config: any): ProviderChoice[] {
             ? "Not signed in"
             : p.status !== "ready" || p.availability === "unavailable"
               ? "Not ready"
-              : p.supportedRuntimeModes && !p.supportedRuntimeModes.includes(binding.runtimeMode)
-                ? binding.runtimeMode === "approval-required"
-                  ? "Approval mode unavailable"
-                  : `${binding.runtimeMode} mode unavailable`
-                : !p.models?.some((m: any) => !m.isLegacy)
-                  ? "No models"
-                  : undefined);
+              : !p.models?.some((m: any) => !m.isLegacy)
+                ? "No models"
+                : undefined);
     return {
       instanceId: p.instanceId,
       driver: p.driver,
       label: p.displayName || p.driver,
       available: !reason,
       unavailableReason: reason,
+      supportedRuntimeModes: p.supportedRuntimeModes?.filter((m: unknown) => chatMode(m) || m === "full-access"),
       models: (p.models ?? [])
         .filter((m: any) => !m.isLegacy)
         .map((m: any) => {
@@ -119,15 +117,28 @@ let ws: WebSocket | undefined,
   closing = false;
 let renewal: ReturnType<typeof setTimeout>, reconnect: ReturnType<typeof setTimeout>;
 // Only server-projected metadata can authorize a signed URL. Never trust a caller's file name or MIME.
-const verified = new Map<string, Map<string, Attachment>>();
+type LocalPicture = { type: "local"; path: string };
+const verified = new Map<string, Map<string, Attachment | LocalPicture>>();
 function inThread(threadId: string, record: any) {
   return record && (record.threadId == null || record.threadId === threadId) &&
     (record.sourceThreadId == null || record.sourceThreadId === threadId);
 }
 function indexAttachments(threadId: string, record: any) {
   const images = verified.get(threadId);
-  if (!images || !inThread(threadId, record) || !Array.isArray(record.attachments)) return;
-  for (const a of record.attachments) if (a?.type === "image" && typeof a.id === "string") images.set(a.id, a);
+  if (!images || !inThread(threadId, record)) return;
+  if (Array.isArray(record.attachments))
+    for (const a of record.attachments) if (a?.type === "image" && typeof a.id === "string") images.set(a.id, a);
+  const page = renderedPage(threadId, record);
+  if (page) {
+    const name = page.title.replace(/[\\/:*?"<>|\p{Cc}]+/gu, " ").trim().slice(0, 120) || "Diagram";
+    images.set(page.attachmentId, { type: "file", id: page.attachmentId, name: name + ".html", mimeType: "text/html", sizeBytes: 0 });
+  }
+  if ((record.type === "assistant_message" || record.role === "assistant") && typeof record.text === "string") {
+    for (const match of record.text.matchAll(/!\[[^\n\]]*\]\(\s*(?:<([^>\n]+)>|([^\s]+?\.(?:png|jpe?g|webp|svg)))\s*\)/gi)) {
+      const path = imagePath(match[1] ?? match[2]);
+      if (path) images.set(path, { type: "local", path });
+    }
+  }
 }
 function indexImages(threadId: string, page: any) {
   for (const m of page.messages ?? []) indexAttachments(threadId, m);
@@ -514,8 +525,8 @@ function message(m: any) {
     ...(m.context === undefined ? {} : { context: validateContext(m.text, m.context) }),
   };
 }
-async function selection(t: Target) {
-  const p = (await config()).find((p) => p.available && p.instanceId === t?.instanceId);
+async function selection(t: Target, runtimeMode = binding.runtimeMode) {
+  const p = forMode(await config(), runtimeMode).find((p) => p.available && p.instanceId === t?.instanceId);
   const m = p?.models.find((m) => m.slug === t.model);
   check(p && m);
   if (t.options?.length) {
@@ -532,12 +543,58 @@ async function config() {
 }
 const assetLimit = 15 * 1024 * 1024;
 const imageType = /^image\/(png|jpeg|webp)$/;
+function localPicture(path: string) {
+  const roots = [binding.workspaceRoot];
+  if (binding.profile === "main") {
+    roots.push(binding.home + "/.codex-t3/generated_images", binding.home + "/.codex/generated_images");
+  }
+  // Accept loose pictures in macOS scratch space, without opening up its directory trees.
+  const temp = binding.profile === "main" && /^\/(?:private\/)?tmp\/[^/]+$/.test(path);
+  if (temp && path.startsWith("/tmp/") && realpathSync("/tmp") === "/private/tmp") path = "/private" + path;
+  const root = temp ? path.slice(0, path.lastIndexOf("/")) : roots.find(dir => path.startsWith(dir + "/"));
+  check(root && !path.slice(root.length + 1).split("/").some(s => s.startsWith(".")));
+  check(realpathSync(path) === path && lstatSync(path).isFile());
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    const svg = /\.svg$/i.test(path);
+    if (temp) check(!svg && stat.uid === process.getuid?.() && stat.nlink === 1);
+    check(stat.isFile() && stat.size > 0 && stat.size <= (svg ? 300_000 : assetLimit));
+    const bytes = Buffer.alloc(stat.size);
+    check(readSync(fd, bytes) === stat.size);
+    if (svg) return { mime: "image/svg+xml", data: bytes.toString("utf8") };
+    const mime = bytes.subarray(0, 8).toString("hex") === "89504e470d0a1a0a" ? "image/png"
+      : bytes.subarray(0, 3).toString("hex") === "ffd8ff" ? "image/jpeg"
+      : bytes.toString("ascii", 0, 4) === "RIFF" && bytes.toString("ascii", 8, 12) === "WEBP" ? "image/webp" : null;
+    check(mime);
+    return { mime, data: bytes.toString("base64") };
+  } finally { closeSync(fd); }
+}
+async function visual(threadId: string, { attachmentId, path }: Args) {
+  const key = path ?? attachmentId;
+  check(typeof key === "string");
+  if (!verified.get(threadId)?.has(key)) await snapshot(threadId);
+  const file = verified.get(threadId)?.get(key);
+  if (!file) throw fault("missing", "Visual unavailable");
+  if (file.type === "local") {
+    check(path === file.path);
+    return localPicture(file.path);
+  }
+  check(attachmentId === file.id && safeName(file.name));
+  if (file.type === "image") check(imageType.test(file.mimeType) && file.sizeBytes <= assetLimit);
+  else check(file.mimeType === "text/html");
+  return download(file);
+}
 async function asset(threadId: string, { attachmentId, fileName, mimeType }: Args) {
   check(typeof attachmentId === "string" && safeName(fileName) && typeof mimeType === "string" && imageType.test(mimeType));
   if (!verified.get(threadId)?.has(attachmentId)) await snapshot(threadId);
   const file = verified.get(threadId)?.get(attachmentId);
   if (!file) throw fault("missing", "T3 image unavailable");
-  check(file.name === fileName && file.mimeType === mimeType && file.sizeBytes <= assetLimit);
+  check(file.type === "image" && file.name === fileName && file.mimeType === mimeType && file.sizeBytes <= assetLimit);
+  return download(file);
+}
+async function download({ id: attachmentId, name: fileName, mimeType }: Attachment) {
+  const limit = mimeType === "text/html" ? 1024 * 1024 : assetLimit;
   for (let attempt = 0; attempt < 2; attempt++) {
     const { relativeUrl } = await rpc("assets.createUrl", {
       resource: { _tag: "attachment", attachmentId, fileName, mimeType, disposition: "inline" },
@@ -552,7 +609,7 @@ async function asset(threadId: string, { attachmentId, fileName, mimeType }: Arg
       continue;
     }
     const mime = res.headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase();
-    if (!mime || !imageType.test(mime) || mime !== mimeType || Number(res.headers.get("Content-Length")) > assetLimit) {
+    if (mime !== mimeType || Number(res.headers.get("Content-Length")) > limit) {
       await res.body?.cancel();
       throw fault("invalid", "Invalid T3 image");
     }
@@ -564,14 +621,15 @@ async function asset(threadId: string, { attachmentId, fileName, mimeType }: Arg
       const { done, value } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > assetLimit) {
+      if (size > limit) {
         await reader.cancel();
-        throw fault("too_large", "T3 image exceeds 15 MiB");
+        throw fault("too_large", "T3 visual exceeds size limit");
       }
       chunks.push(value);
     }
     check(size > 0);
-    return { mime, data: Buffer.concat(chunks, size).toString("base64") };
+    const body = Buffer.concat(chunks, size);
+    return { mime, data: body.toString(mime === "text/html" ? "utf8" : "base64") };
   }
   throw fault("missing", "T3 image unavailable");
 }
@@ -615,7 +673,12 @@ async function operate({ op, id, args: a }: Request) {
       if (e.code !== "missing") throw e;
     });
     check(!existing?.projection.thread.archivedAt);
-    const modelSelection = await selection(a.modelSelection as Target);
+    let runtimeMode = binding.runtimeMode;
+    if (a.runtimeMode !== undefined && a.runtimeMode !== runtimeMode) {
+      check(binding.profile === "main" && chatMode(a.runtimeMode));
+      runtimeMode = a.runtimeMode;
+    }
+    const modelSelection = await selection(a.modelSelection as Target, runtimeMode);
     const initialMessage = message(a.initialMessage);
     const result = await rpc("orchestration.launchThread", {
       commandId: uuid(a.commandId),
@@ -624,7 +687,7 @@ async function operate({ op, id, args: a }: Request) {
       title: a.title,
       generateTitle: false,
       modelSelection,
-      runtimeMode: binding.runtimeMode,
+      runtimeMode,
       interactionMode: "default",
       workspaceStrategy: { type: "root" },
       initialMessage,
@@ -635,6 +698,7 @@ async function operate({ op, id, args: a }: Request) {
     return result;
   }
   if (op === "asset") return asset(threadId, a);
+  if (op === "visual") return visual(threadId, a);
   if (!verified.has(threadId)) await snapshot(threadId);
   if (op === "history") {
     check(typeof a.cursor === "string" && a.cursor);
@@ -661,22 +725,29 @@ async function operate({ op, id, args: a }: Request) {
     const selected = p.thread.modelSelection;
     if (a.expected && !sameTarget(a.expected as Target, selected)) throw fault("conflict", "Selection changed in T3");
     check(
-      (await config()).some(
+      forMode(await config(), p.thread.runtimeMode ?? binding.runtimeMode).some(
         (choice) =>
           choice.available && choice.instanceId === selected.instanceId && choice.models.some((m) => m.slug === selected.model),
       ),
     );
     command = { ...common, ...message(a), createdBy: "user", creationSource: "web", dispatchMode: { type: "start_immediately" } };
-  } else if (type === "thread.model-selection.set") {
-    const modelSelection = await selection(a.modelSelection as Target);
+  } else if (type === "thread.model-selection.set" || type === "thread.runtime-mode.set") {
     const p = (await snapshot(threadId)).projection;
     if (
       p.thread.archivedAt ||
-      (a.expected && !sameTarget(a.expected as Target, p.thread.modelSelection)) ||
+      p.runtimeRequests?.some((r: any) => r.status === "pending") ||
       p.runs.some((r: any) => ["queued", "preparing", "starting", "running", "waiting"].includes(r.status))
     )
       throw fault("conflict", "Thread changed in T3");
-    command = { ...common, modelSelection };
+    if (type === "thread.runtime-mode.set") {
+      check(binding.profile === "main" && chatMode(a.runtimeMode));
+      if (!a.expected || a.expected !== p.thread.runtimeMode) throw fault("conflict", "Permissions changed in T3");
+      check(forMode(await config(), a.runtimeMode).some(c => c.available && c.instanceId === p.thread.modelSelection.instanceId));
+      command = { ...common, runtimeMode: a.runtimeMode };
+    } else {
+      if (a.expected && !sameTarget(a.expected as Target, p.thread.modelSelection)) throw fault("conflict", "Selection changed in T3");
+      command = { ...common, modelSelection: await selection(a.modelSelection as Target, p.thread.runtimeMode) };
+    }
   } else if (type === "runtime-request.respond" || type === "thread.user-input.dismiss") {
     const p = (await snapshot(threadId)).projection;
     const row = p.visibleTurnItems.find(

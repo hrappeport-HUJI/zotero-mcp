@@ -3,7 +3,7 @@
 This fork extends [Zotero MCP / Zotero Agent](https://github.com/54yyyu/zotero-mcp) with a single universal `.xpi` that defaults to **Stock ACP** (`Claude Code`, `Codex`, `pi`, `OpenCode`, `Custom`) and offers **T3 Code** as a runtime option in the provider picker (macOS):
 
 - **T3 Code bridge** (`plugin/src/t3/bridge.ts`): bundled generically into the lazy `panel.js` with zero personal paths, UUIDs, or build-time config. Connects over loopback (`127.0.0.1:3773`) with scoped session leases, multi-provider switching with portable handoffs, and approval cards.
-- **Quiet Reading Margin UI**: slim header, native hidden paper context (`t3-context://`) with clean visible blockquotes, lazy-loaded sent-message thumbnails with lightbox/zoom, and an **Auto** toggle (off by default) for live PDF selection/figure context.
+- **Quiet Reading Margin UI** includes a slim header, hidden paper context (`t3-context://`), visible blockquotes, zoomable thumbnails, per-chat permissions and an **Attach selections** toggle for live PDF selections and figures.
 - **Inline `za-marks` proposals**: proposed highlights, areas, and notes stay off the PDF until you press **Add**, support per-mark and batch **Undo**, and offer an **Agent marks only** filter on supported Zotero 10 readers.
 - **On-PDF figure workflow**: automatic SDT/PDF.js figure detection, click-to-highlight, cross-iframe pointer drag into the chat composer, and an interactive **8-handle adjustable crop** mode (hold `C` to crop/resize).
 
@@ -79,16 +79,26 @@ No `t3.local.json` or separate T3 build is required. This writes `plugin/dist/zo
 1. Open the Zotero Agent panel (or **Zotero → Settings → Zotero Agent**).
 2. Under **Agent**, select **T3 Code** (no UUID hunting required).
 3. Click the refresh button (`↻`) if needed to load active projects from your local T3 Code server, and pick your reading workspace from the dropdown.
-4. Choose the default **New papers** mode: **Ask before acting** (`approval-required`, default), **Auto-accept edits** (`auto-accept-edits`), or **Auto** (`auto`).
+4. Choose the **New papers** mode. **Auto** (`auto`) is the default for a fresh setup. The other options are **Ask before acting** (`approval-required`) and **Auto-accept edits** (`auto-accept-edits`). Existing settings are preserved.
 5. *(Optional)* Choose an **Obsidian vault** folder (off by default; expects `Library/Literature` and `Review`) to enable the quiet **In your notebook** echo bar and `⋯ → Draft vault note…` / **Send to Review** cards.
 6. Click **Use T3 Code**.
 
 You can switch back to Stock ACP anytime via **⋯ → Settings** inside the T3 reading header (or the Settings button on offline/error screens) without reinstalling the add-on. Translate continues running on your last selected ACP agent.
 
+### Chat controls
+
+Click the shield next to Send to choose permissions for the current paper. You can do this before the first message or between turns. Existing chats sync the change with T3 Code. The **New papers** default stays the same. Only T3 Code can grant Full access.
+
+The chain button, **Attach selections**, automatically includes live PDF selections, highlights and figures in your message when enabled. It starts off. In narrow panels the chain icon appears on its own.
+
 ### Automatic wrapper & per-project storage
 
 - **Read-only CLI wrapper:** When T3 opens, Zotero Agent automatically generates and verifies a hardened read-only wrapper at `<profileDir>/zotero-chat/bin/zotero-cli` (no manual shell script step). It runs with an isolated `HOME` (`<profileDir>/zotero-chat/cli-home`), `ZOTERO_NO_CLAUDE=true`, `ZOTERO_LOCAL=true`, `ZOTERO_LOCAL_PORT=23119`, `ZOTERO_LOCAL_WRITE=false`, API keys unset, strict symlink checks, and a read-only subcommand allowlist (allowing group library reads with validated `ZOTERO_LIBRARY_ID`/`ZOTERO_LIBRARY_TYPE`).
 - **Per-project storage:** T3 paper indexes, drafts, pending uploads, anchors, and cached previews live under `<profileDir>/zotero-chat/t3-projects/<environmentId>_<projectId>/`. Existing legacy `<profileDir>/zotero-chat/t3-papers.json` indexes continue to be used in place for their matching project. Switching projects or switching to Stock ACP preserves every project's state intact.
+
+### Pictures and diagrams in replies
+
+Zotero displays completed T3 `html_render` attachments in isolated frames, including when reopening a paper. The panel can also display attached images and Markdown image embeds such as `![Plot](</absolute/path/plot 1.png>)`. Zotero can read local PNG, JPEG, WebP and SVG files inside the selected project or a Codex `generated_images` folder under `~/.codex-t3` or `~/.codex`. It can also show PNG, JPEG and WebP files owned by you directly in `/private/tmp` or `/tmp` while the files exist. The assistant must have embedded the image in that chat. Remote image URLs are never fetched. Click a picture to enlarge it. If a file is unavailable, use **Retry** or **Open in T3**.
 
 ---
 
@@ -109,7 +119,7 @@ Trial builds lock the profile, data directory, project, environment, workspace, 
 
 - **No executable paths or tokens in prefs:** Zotero preferences store only your selected T3 environment UUID, project UUID, workspace root, default new-paper mode, and optional Obsidian vault root. `node`, `~/.t3/bin/t3`, and `zotero-cli` are discovered at runtime.
 - **Discovery lease:** Refreshing the project list runs a one-shot `bridge --discover` call with a 5-minute `orchestration:read` bearer session and revokes it in `finally` before exiting (never run passively on Preferences open).
-- **Read-only CLI wrapper:** `ZOTERO_LOCAL_WRITE=false` and the subcommand allowlist block writes through the wrapper, though provider shell tools are **not** OS-sandboxed. By default new threads launch in **`approval-required`** mode so you can review command approval cards; existing threads keep the mode they started in.
+- **Read-only CLI wrapper** — `ZOTERO_LOCAL_WRITE=false` and the subcommand allowlist block writes through the wrapper, though provider shell tools are **not** OS-sandboxed. T3 handles approvals in **Auto** and may still ask you to review higher-risk actions.
 - **Local paper text cache:** Extracted PDF text (with `[p.N]` / printed page labels) is cached under `<profileDir>/zotero-chat/papers/` (never inside `workspaceRoot`) with LRU pruning (200 MB / 60 days). Each thread deduplicates sent page windows per active provider session so follow-up questions on the same page send no duplicate prose.
 - **Loopback update URL:** `plugin/addon.json` keeps a dead loopback `updateUrl` so upstream auto-updates will not overwrite your local fork build.
 - **Provider data controls:** Before opening unpublished manuscripts, check model-training toggles for each provider you enable in T3 Code and remember that switching providers sends text history to the new provider.

@@ -35,6 +35,7 @@ import { FIGURE_DRAG_MIME, T3FiguresPopover } from "./t3-figures-ui.ts";
 import { closeModals, openLightbox, openReadOnlyModal } from "./t3-lightbox.ts";
 import type { NormRect } from "./t3-lightbox.ts";
 import { T3Picker } from "./t3-picker.ts";
+import { MODES } from "./settings-t3.ts";
 import {
   FilterBar,
   computeAnchorStats,
@@ -564,6 +565,7 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
     marksForRow: (rowKey: RowKey) => view?.marks.filter((m) => m.rowKey === rowKey) ?? [],
     markAction: runMarkAction,
     loadAttachment: (ref) => (handle?.loadAttachment ? handle.loadAttachment(ref) : Promise.resolve(null)),
+    loadVisual: (ref) => handle?.loadVisual?.(ref) ?? Promise.resolve(null),
     lightboxRoot: () => app,
     noteSent: (rowKey, proposal) => sentNotes.get(noteKey(rowKey, proposal)),
     noteSending: (rowKey, proposal) => sendingNotes.has(noteKey(rowKey, proposal)),
@@ -830,6 +832,7 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
     "button.cauto",
     {
       type: "button",
+      "aria-label": "Automatically attach PDF selections",
       "aria-pressed": "false",
       onclick: () => {
         const next = !isAutoAttach();
@@ -850,7 +853,7 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
       },
     },
     icon("link"),
-    h("span.cauto__t", null, "Auto"),
+    h("span.cauto__t", null, "Attach selections"),
   ) as HTMLButtonElement;
 
   function syncAutoAttachButton(): void {
@@ -861,12 +864,41 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
       : "Auto-attach PDF selections & highlights: Off — drag or click Add to chat instead";
   }
 
+  const modeLabel = h("span.chat-mode__value");
+  const modes = MODES.map(m => h("option", { value: m.id }, m.label) as HTMLOptionElement);
+  const fullAccess = h("option", { value: "full-access", disabled: true }, "Full access") as HTMLOptionElement;
+  const modeSelect = h("select", {
+    "aria-label": "Permissions for this chat",
+    onchange: () => {
+      const next = MODES.find(m => m.id === modeSelect.value);
+      modeSelect.value = view?.runtimeMode ?? view?.configuredRuntimeMode ?? "";
+      if (!modeSelect.disabled && next) act(p => p.setRuntimeMode!(next.id));
+    },
+  }, modes, fullAccess) as HTMLSelectElement;
+  const permissions = h("label.pick.chat-mode", { hidden: true },
+    icon("shield"), h("span.chat-mode__title", null, "Permissions"), modeLabel, icon("chevDown"), modeSelect);
+
+  function syncPermissions(v: ReadingView) {
+    const mode = v.runtimeMode ?? (!v.threadId && v.configuredRuntimeMode);
+    const current = MODES.find(m => m.id === mode);
+    permissions.hidden = !mode;
+    if (!mode) return;
+    const supported = v.providers.find(p => p.instanceId === v.selected?.instanceId)?.supportedRuntimeModes;
+    modes.forEach(o => { o.disabled = !!supported && !supported.includes(o.value); });
+    fullAccess.hidden = mode !== "full-access";
+    modeSelect.value = mode;
+    modeLabel.textContent = current?.short ?? (mode === "full-access" ? "Full access" : mode);
+    modeSelect.disabled = !handle?.setRuntimeMode || !(v.canSetRuntimeMode ?? v.canSend);
+    modeSelect.title = `Permissions for this chat · ${current?.label ?? modeLabel.textContent}` +
+      (modeSelect.disabled && v.blockedReason ? ` · ${v.blockedReason}` : "");
+  }
+
   const sendBtn = h(
     "button.send",
     { type: "button", "aria-label": "Send", onclick: () => submit(true) },
     icon("send"),
   ) as HTMLButtonElement;
-  const statusDetail = h("span.stat__t", { style: "flex:99 1 0;min-width:0;text-align:right;font-size:var(--fs-1);color:var(--ink-muted)" });
+  const statusDetail = h("span.stat__t", { style: "text-align:right;font-size:var(--fs-1);color:var(--ink-muted)" });
   const toolsRow = h(
     "div.ctools",
     null,
@@ -875,6 +907,7 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
     autoAttachBtn,
     h("span.ctools__fill"),
     statusDetail,
+    permissions,
     sendBtn,
   );
   composerEl.append(contextStrip.el, input, toolsRow);
@@ -1062,7 +1095,7 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
       reconciling: v.reconciling,
       detail: v.detail,
       runtimeMode: v.runtimeMode,
-      configuredRuntimeMode: v.configuredRuntimeMode,
+      configuredRuntimeMode: v.threadId ? undefined : v.configuredRuntimeMode,
       markCount: v.marks.length,
       canDraftNote: !!port.sendNoteToReview,
     });
@@ -1084,8 +1117,8 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
     figuresPopover.setAvailable(!!handle?.listFigures);
     earlierBar.hidden = !v.hasMoreHistory || !!activeFilter;
 
-    statusDetail.textContent = statusDetail.title =
-      v.detail || v.blockedReason || (v.runtimeMode ? `This thread: ${v.runtimeMode}` : "");
+    statusDetail.textContent = statusDetail.title = v.detail || v.blockedReason || "";
+    syncPermissions(v);
     syncSendButton();
 
     picker.update(v.providers, v.selected, lastTurnInstanceId(v));
@@ -1186,6 +1219,8 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
     input.disabled = true;
     sendBtn.disabled = true;
     statusDetail.textContent = "";
+    permissions.hidden = true;
+    modeSelect.disabled = true;
     showError("");
     connBanner.update({ visible: false, reconciling: false });
     contextStrip.update([], undefined, new Set());
