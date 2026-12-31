@@ -1,6 +1,6 @@
 // Shared blow-up Lightbox modal with Fit/100% zoom, explicit Go-to-source, drag-to-crop overlay,
 // and reusable read-only inspection modal (for exact outgoing message & sent context).
-import type { ZoteroRef } from "../types.ts";
+import type { ReadingHost, ZoteroRef } from "../types.ts";
 import { copyText, env, flashCheck, h, icon, setKids, svg } from "./dom.ts";
 
 export type NormRect = [number, number, number, number];
@@ -73,6 +73,7 @@ export interface LightboxOptions {
   onAdjustCrop?: ((normRect: NormRect) => void) | undefined;
   onEnterCrop?: ((from: HTMLElement) => void) | undefined;
   onCopy?: (() => void) | undefined;
+  exportFigure?: ReadingHost["exportFigure"];
   returnFocusTo?: HTMLElement | null | undefined;
 }
 
@@ -322,10 +323,43 @@ export function openLightbox(opts: LightboxOptions): ModalHandle {
 
   const captionEl = opts.caption ? h("div.t3-lb__caption", null, opts.caption) : null;
   const foot = h("div.t3-lb__foot");
+  const result = h("div.t3-lb__result", { role: "status" });
+  let exporting = false;
+  const syncExport = () => {
+    for (const b of exportButtons) b.disabled = exporting || (cropping && !validCrop());
+  };
+  const exportButtons = (["copy", "save"] as const).map(action => {
+    const copy = action === "copy";
+    const btn = h("button.btn.btn--sm.t3-lb__" + action + "-image", {
+      type: "button", title: copy ? "Copy high-resolution image to clipboard" : "Save high-resolution PNG…",
+      onclick: async () => {
+        const ref = opts.ref;
+        if (btn.disabled || !opts.exportFigure || !ref) return;
+        const rect = cropping ? pendingRect : ref.rect;
+        if (!rect || (cropping && !validCrop())) return;
+        exporting = true;
+        syncExport();
+        result.textContent = "Exporting…";
+        try {
+          result.textContent = await opts.exportFigure({ ...ref, rect }, opts.label, action) ?? "";
+        } catch (e: any) {
+          result.textContent = e?.message || "Could not export image";
+        } finally {
+          exporting = false;
+          syncExport();
+        }
+      },
+    }, icon(copy ? "copy" : "download"), copy ? "Copy image" : "Save PNG") as HTMLButtonElement;
+    return btn;
+  });
 
   const validCrop = () => !!pendingRect && pendingRect[2] >= 0.02 && pendingRect[3] >= 0.02;
 
   const syncFooter = (focusControl = false) => {
+    const canExport = opts.exportFigure && opts.ref?.itemKey && opts.ref.attachmentKey &&
+      opts.ref.pageIndex != null && (cropping || opts.ref.rect);
+    if (!exporting) result.textContent = "";
+    syncExport();
     cropLayer.hidden = !cropping;
     stage.classList.toggle("t3-lb__stage--crop", cropping);
     if (cropping) {
@@ -360,10 +394,9 @@ export function openLightbox(opts: LightboxOptions): ModalHandle {
       ) as HTMLButtonElement;
       setKids(
         foot,
-        h("span.t3-lb__crop-hint", null, validCrop() ? "Drag again to refine, then Apply crop." : "Drag on the image to crop."),
-        h("span.t3-lb__spacer"),
-        cancelBtn,
-        applyBtn,
+        canExport ? exportButtons :
+          h("span.t3-lb__crop-hint", null, validCrop() ? "Drag again to refine, then Apply crop." : "Drag on the image to crop."),
+        h("span.t3-lb__crop-actions", null, cancelBtn, applyBtn),
       );
       if (focusControl) (applyBtn.disabled ? cancelBtn : applyBtn).focus?.();
       return;
@@ -420,7 +453,7 @@ export function openLightbox(opts: LightboxOptions): ModalHandle {
         },
       },
       icon("copy"),
-      "Copy",
+      canExport ? (opts.caption ? "Copy caption" : "Copy label") : "Copy",
     ) as HTMLButtonElement;
 
     const closeBtn = h(
@@ -429,7 +462,7 @@ export function openLightbox(opts: LightboxOptions): ModalHandle {
       "Close",
     );
 
-    setKids(foot, goBtn, cropBtn, h("span.t3-lb__spacer"), copyBtn, closeBtn);
+    setKids(foot, canExport && exportButtons, goBtn, cropBtn, h("span.t3-lb__spacer"), copyBtn, closeBtn);
     if (focusControl) (cropBtn ?? shutBtn).focus?.();
   };
 
@@ -454,7 +487,7 @@ export function openLightbox(opts: LightboxOptions): ModalHandle {
 
   syncFooter(false);
 
-  const dialog = h("div.t3-lb__dialog", null, head, stage, captionEl, foot);
+  const dialog = h("div.t3-lb__dialog", null, head, stage, captionEl, result, foot);
   const box = h(
     "div.t3-lb",
     {

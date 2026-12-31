@@ -566,6 +566,7 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
     markAction: runMarkAction,
     loadAttachment: (ref) => (handle?.loadAttachment ? handle.loadAttachment(ref) : Promise.resolve(null)),
     loadVisual: (ref) => handle?.loadVisual?.(ref) ?? Promise.resolve(null),
+    exportFigure: host.reading?.exportFigure,
     lightboxRoot: () => app,
     noteSent: (rowKey, proposal) => sentNotes.get(noteKey(rowKey, proposal)),
     noteSending: (rowKey, proposal) => sendingNotes.has(noteKey(rowKey, proposal)),
@@ -763,14 +764,15 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
             return;
           }
           const src = `data:${pageChip.image.mime};base64,${pageChip.image.data}`;
-          const initialCrop = chipCropRects.get(chip.id) ?? ([0, 0, 1, 1] as const);
+          const initialCrop = chipCropRects.get(chip.id) ?? chip.ref.rect ?? ([0, 0, 1, 1] as const);
           openLightbox({
             root: app,
             src,
             label: chip.label || "Figure",
             pageLabel,
             caption: chip.text,
-            ref: chip.ref,
+            ref: pageChip.ref,
+            exportFigure: host.reading?.exportFigure,
             initialCrop,
             startCropping: true,
             onOpen: (ref) => void host.open(ref),
@@ -787,6 +789,7 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
   }
 
   const contextStrip = new T3ContextStrip({
+    exportFigure: host.reading?.exportFigure,
     onOpen: (ref) => void host.open(ref),
     onRemoveChip: (chip) => {
       removedChipIds.add(chip.id);
@@ -813,6 +816,7 @@ export function mountReading(root: ShadowRoot, host: PanelHost, port: ReadingPor
     onSelect: (target) => act((p) => p.select(target)),
   });
   const figuresPopover = new T3FiguresPopover(composerEl, {
+    exportFigure: host.reading?.exportFigure,
     listFigures: (opts) => (handle?.listFigures ? handle.listFigures(opts) : Promise.resolve([])),
     renderFigure: (candidate) => {
       if (!handle?.renderFigure) return Promise.reject(new Error("Figure rendering is unavailable."));

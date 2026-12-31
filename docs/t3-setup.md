@@ -91,6 +91,12 @@ Click the shield next to Send to choose permissions for the current paper. You c
 
 The chain button, **Attach selections**, automatically includes live PDF selections, highlights and figures in your message when enabled. It starts off. In narrow panels the chain icon appears on its own.
 
+### Exporting a figure
+
+Hover over a detected figure in the PDF and click the overlapping squares to copy the image, or the download arrow to save a PNG. To export part of a figure, select it, hold **C**, drag over the area and release **C**. The toolbar now acts on that crop. You can also use the crop icon. In the chat preview, **Copy image** and **Save PNG** work on the current crop even before you apply it. Neither action sends a message.
+
+Keep the source PDF open. Zotero Agent redraws the selection in the PDF's original colors, independent of zoom and the chat thumbnail. It uses the largest size that fits within 33,554,432 pixels and 16,384 pixels per side to limit memory use. Vector lines and text scale up cleanly. Scans and photos retain the detail available in the original.
+
 ### Automatic wrapper & per-project storage
 
 - **Read-only CLI wrapper:** When T3 opens, Zotero Agent automatically generates and verifies a hardened read-only wrapper at `<profileDir>/zotero-chat/bin/zotero-cli` (no manual shell script step). It runs with an isolated `HOME` (`<profileDir>/zotero-chat/cli-home`), `ZOTERO_NO_CLAUDE=true`, `ZOTERO_LOCAL=true`, `ZOTERO_LOCAL_PORT=23119`, `ZOTERO_LOCAL_WRITE=false`, API keys unset, strict symlink checks, and a read-only subcommand allowlist (allowing group library reads with validated `ZOTERO_LIBRARY_ID`/`ZOTERO_LIBRARY_TYPE`).

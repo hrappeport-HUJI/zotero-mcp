@@ -24,7 +24,8 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 // 0.18.0.16 (2026-12-21): local session-deduplicated paper context cache + configurable runtimeMode (panel.js 1,311,999 B, XPI 417,450 B).
 // 0.18.0.17 (2026-12-21): generic default build (no T3 bridge/config: plugin.js 10,610 B, panel.js 1,280,757 B, XPI 414,779 B); shared reading + safe ACP continuity in T3 build (plugin.js 11,652 B, panel.js 1,307,080 B, XPI 423,384 B).
 // 0.18.0.18 ships the generic bridge, discovery and provider switcher in every panel.
-const BUDGET = { "plugin.js": 12_000, "panel.js": 1_380_000, "zotero-agent.xpi": 440_000 };
+// 0.18.0.21 adds PDF figure export and native clipboard support (trial XPI ~442 kB).
+const BUDGET = { "plugin.js": 12_000, "panel.js": 1_380_000, "zotero-agent.xpi": 445_000 };
 
 function buildWith(extra: Record<string, string>, cwd = root) {
   const env = { ...process.env };

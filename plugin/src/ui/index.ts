@@ -243,7 +243,8 @@ class Panel implements StockPanel {
     const r = host.reading;
     if (r?.loadSentImage) {
       const load = r.loadSentImage.bind(r);
-      this.feed.setReading({ loadSentImage: (id) => { const sid = this.chat.saved?.id; return sid ? load(sid, id) : Promise.resolve(null); }, lightboxRoot: () => this.app });
+      this.feed.setReading({ loadSentImage: (id) => { const sid = this.chat.saved?.id; return sid ? load(sid, id) : Promise.resolve(null); },
+        lightboxRoot: () => this.app, exportFigure: this.host.reading?.exportFigure });
     }
     this.viewEl = h("div.viewhost", { hidden: true });
     this.app = h("div.zmc", { dataset: { theme: host.theme(), view: "chat" }, onkeydown: (e: KeyboardEvent) => this.onKey(e) }, hd, this.shellBar, this.paperBar, h("div.body", null, this.chatEl, this.viewEl));
@@ -870,6 +871,7 @@ class Panel implements StockPanel {
       },
       onPreviewChip: (c, from) => this.previewChip(c, from),
       ...(list && render ? { figures: {
+        exportFigure: r.exportFigure,
         listFigures: (o) => list(o),
         // Listed from the paper open now: rendered from that paper, and dropped if another paper or chat took over meanwhile.
         renderFigure: async (c) => {
@@ -970,11 +972,12 @@ class Panel implements StockPanel {
     closeModals(this.app);
     openLightbox({
       root: this.app, src: `data:${img.mime};base64,${img.data}`, label: base.label, pageLabel: c.ref.pageLabel, caption: c.text,
-      ref: c.kind !== "image" && hasGenuinePdfRef(c.ref) ? c.ref : undefined,
+      ref: c.kind !== "image" && hasGenuinePdfRef(c.ref) ? page?.ref ?? c.ref : undefined,
+      exportFigure: this.host.reading?.exportFigure,
       onOpen: (ref) => void this.open(ref),
       onEnterCrop: crop && !page ? (trigger) => void again([0, 0, 1, 1]).then((p) => { if (p) this.previewChip(c, trigger, p); }, (e) => this.warn(errMessage(e))) : undefined,
       ...(crop && page ? {
-        initialCrop: this.cropRects.get(c.id) ?? [0, 0, 1, 1], startCropping: true,
+        initialCrop: this.cropRects.get(c.id) ?? c.ref.rect ?? [0, 0, 1, 1], startCropping: true,
         onAdjustCrop: (rect: NormRect) => void again(rect).then((cut) => {
           if (!cut) return;
           this.cropRects.set(cut.id, rect);

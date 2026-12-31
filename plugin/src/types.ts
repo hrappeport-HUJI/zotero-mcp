@@ -479,6 +479,8 @@ export interface HandoffTarget {
 
 /** Reader-side figure and image services, independent of the T3 backend. Every member is optional: a host offers what it can. */
 export interface ReadingHost {
+  /** Render only the selected PDF region for local export. A cancelled Save returns null. */
+  exportFigure?(ref: ZoteroRef, label: string, action: "copy" | "save"): Promise<string | null>;
   listFigures?(opts?: { readonly pageIndex?: number }): Promise<readonly FigureCandidate[]>;
   renderFigure?(candidate: {
     readonly pageIndex: number;

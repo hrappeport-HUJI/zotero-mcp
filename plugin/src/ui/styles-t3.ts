@@ -822,7 +822,9 @@ export const T3_STYLES = `
   padding: 6px var(--s2); border-top: 1px solid var(--rule); background: var(--paper-raised);
 }
 .zmc .t3-lb__spacer { flex: 1; }
+.zmc .t3-lb__crop-actions { display: flex; gap: var(--s1); margin-inline-start: auto; }
 .zmc .t3-lb__crop-hint { font-size: var(--fs-1); color: var(--ink-muted); }
+.zmc .t3-lb__result:not(:empty) { padding: 5px var(--s2); font-size: var(--fs-1); color: var(--ink); overflow-wrap: anywhere; }
 
 .zmc .ro-modal__card {
   width: 100%; max-width: 100%; max-height: 92%;

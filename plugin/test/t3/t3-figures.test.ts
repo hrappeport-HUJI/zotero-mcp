@@ -2,8 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { setImmediate as tick } from "node:timers/promises";
 import {
-  detectFigures, matchCaptionToRegions, mergeFigureRects, normalizePdfRect, parseCaptionRef, renderFigureCrop, sdtRegions, selectedFigure,
+  detectFigures, matchCaptionToRegions, mergeFigureRects, normalizePdfRect, parseCaptionRef, renderFigureCrop, renderFigurePNG, sdtRegions, selectedFigure,
 } from "../../src/zotero/t3-figures.ts";
+import { exportFigure } from "../../src/zotero/figure-export.ts";
 import { captionMenu } from "../../src/zotero/t3-host.ts";
 
 const origin = { key: "1:PAPER123" as const, title: "Paper", attachmentKey: "ATTACH12" };
@@ -109,6 +110,11 @@ function fixture(t: { after(fn: () => void): void }) {
         return {
           width: 0, height: 0,
           getContext() { return { fillRect() {}, drawImage() {} }; },
+          toBlob(cb: (blob: Blob | null) => void, type: string) {
+            assert.equal(type, "image/png");
+            sizes.push([this.width, this.height]);
+            cb(new Blob(["png"], { type }));
+          },
           toDataURL() { sizes.push([this.width, this.height]); return "data:image/png;base64,cG5n"; },
         };
       },
@@ -145,6 +151,68 @@ function fixture(t: { after(fn: () => void): void }) {
   Object.defineProperty(globalThis, "Zotero", { value: zotero, configurable: true });
   return { zotero, pages, crops, sizes, renders, page, view, reader, doc, frame, att };
 }
+const selected = { libraryID: 1, itemKey: "PAPER123", attachmentKey: "ATTACH12", pageIndex: 1,
+  rect: [0.25, 0.25, 0.5, 0.5] as const };
+
+test("exports draw the selected PDF region directly, independent of preview caps, zoom and reader theme", async t => {
+  const f = fixture(t);
+  const out = await renderFigurePNG(selected);
+  assert.deepEqual([out.width, out.height], [8192, 4096]);
+  assert.deepEqual([...out.bytes], [112, 110, 103]);
+  const draw = f.renders[0];
+  assert.equal(draw.canvasContext.skipBlender, true);
+  assert.equal(draw.recordImages, false);
+  assert.deepEqual([draw.viewport.offsetX, draw.viewport.offsetY], [-4096, -2048]);
+  assert.equal(draw.canvas.width, 0);
+  assert.equal(f.crops.length, 0, "never resize cached preview pixels");
+  const thin = await renderFigurePNG({ ...selected, rect: [0, 0, 0.8, 0.02] });
+  assert.equal(thin.width, 16384);
+  assert.ok(thin.width * thin.height <= 32 * 1024 * 1024);
+  for (const bad of [{ pageIndex: 2 }, { attachmentKey: "OTHERPDF" }, { itemKey: "OTHERKEY" },
+    { rect: undefined }, { rect: [0.5, 0, 0.6, 1] as const }])
+    await assert.rejects(renderFigurePNG({ ...selected, ...bad }));
+  assert.equal(f.renders.length, 2);
+  assert.equal(f.frame.PDFViewerApplication.pdfViewer.currentPageNumber, 2);
+});
+
+test("Save and native image Copy use the same pixels, skip cancellation and release the lock after failure", async t => {
+  const f = fixture(t);
+  const picker = { init() {}, appendFilter() {}, defaultString: "", file: { path: "/chosen/figure" },
+    result: 1, open(cb: (code: number) => void) { cb(this.result); } };
+  const writes: unknown[][] = [], copies: unknown[][] = [];
+  const transfer = { init() {}, addDataFlavor() {}, setTransferData(flavor: string, image: unknown) {
+    assert.equal(flavor, "application/x-moz-nativeimage");
+    assert.deepEqual(image, [112, 110, 103]);
+  } };
+  const services = {
+    Ci: { nsIFilePicker: { returnOK: 0, returnReplace: 2 }, nsIClipboard: { kGlobalClipboard: 1 } },
+    Cc: {
+      "@mozilla.org/filepicker;1": { createInstance: () => picker },
+      "@mozilla.org/image/tools;1": { getService: () => ({ decodeImageFromArrayBuffer: (buf: ArrayBuffer, mime: string) => {
+        assert.equal(mime, "image/png");
+        return [...new Uint8Array(buf)];
+      } }) },
+      "@mozilla.org/widget/transferable;1": { createInstance: () => transfer },
+      "@mozilla.org/widget/clipboard;1": { getService: () => ({ setData: (...args: unknown[]) => copies.push(args) }) },
+    },
+    IOUtils: { write: async (...args: unknown[]) => { writes.push(args); } },
+  };
+  Object.assign(globalThis, services);
+  t.after(() => { for (const k of Object.keys(services)) Reflect.deleteProperty(globalThis, k); });
+  assert.equal(await exportFigure({}, selected, "Figure/1", "save"), null);
+  assert.equal(f.renders.length, 0);
+  assert.equal(picker.defaultString, "Figure 1.png");
+  picker.result = 0;
+  const saving = exportFigure({}, selected, "Fig", "save");
+  await assert.rejects(exportFigure({}, selected, "Fig", "copy"), /Another figure/);
+  assert.equal(await saving, "Saved 8192 × 4096 px");
+  assert.deepEqual(writes, [["/chosen/figure.png", new Uint8Array([112, 110, 103]), { noOverwrite: true }]]);
+  assert.equal(copies.length, 0);
+  await assert.rejects(exportFigure({}, { ...selected, pageIndex: -1 }, "Fig", "copy"));
+  assert.equal(await exportFigure({}, selected, "Fig", "copy"), "Copied 8192 × 4096 px");
+  assert.deepEqual(copies, [[transfer, null, 1]]);
+});
+
 test("a long document scans at most 24 pages, nearest first, and only offers the current whole page", async (t) => {
   const f = fixture(t);
   f.doc.numPages = 300;
