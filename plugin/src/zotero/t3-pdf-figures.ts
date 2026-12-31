@@ -4,6 +4,7 @@ import type { Origin } from "../t3/papers.ts";
 import type { ContextChip } from "../types.ts";
 import { unwrap } from "./open.ts";
 import { detectFigures, renderFigureCrop } from "./t3-figures.ts";
+import type { exportFigure } from "./figure-export.ts";
 
 type Rect = FigureCandidate["rect"];
 type Box = [number, number, number, number];
@@ -17,6 +18,7 @@ const DRAG_THRESHOLD_PX = 5;
 interface Options {
   show(win: any): void;
   attach(event: { paperKey: PaperKey; chip: ContextChip }): void;
+  exportFigure?: typeof exportFigure;
   setDragged(fig: DraggedFigure | null): void;
   allowed(): boolean;
   select?(sel: { origin: Origin; crop: Crop } | null): void;
@@ -154,7 +156,7 @@ export function clearReaderPointer(reader: any, doc?: Document): void {
 
 const STYLE_ID = "za-fig-overlay-style";
 const CSS = `
-.za-fig-layer { position:absolute; inset:0; pointer-events:none; z-index:4; user-select:none; direction:ltr }
+.za-fig-layer { position:absolute; inset:0; pointer-events:none; z-index:4; user-select:none; direction:ltr; container-type:inline-size }
 .za-fig-layer--tool, .za-fig-layer--cropping .za-fig-box, .za-fig-layer--cropping .za-fig-crop-ready { display:none }
 .za-fig-box, .za-fig-crop-ready, .za-fig-surface, .za-fig-crop-box { position:absolute; pointer-events:none; border-radius:4px }
 .za-fig-box--hover, .za-fig-box:focus-within { outline:1.5px dashed #2978c6; outline-offset:2px }
@@ -165,14 +167,20 @@ const CSS = `
 .za-fig-bar, .za-fig-strip { position:absolute; display:flex; align-items:center; pointer-events:auto;
   background:#15324ef2; color:white; border:1px solid #ffffff80; border-radius:14px;
   box-shadow:0 1px 4px #132c4430; white-space:nowrap; font:500 11px/1.25 system-ui,sans-serif }
-.za-fig-bar { top:2px; right:2px; opacity:.32; transition:opacity .12s; z-index:2 }
+.za-fig-bar { top:2px; right:2px; opacity:.32; transition:opacity .12s; z-index:2;
+  transform:translateX(max(0px, calc(100% - var(--za-end, 100cqw) + 5px))) }
 .za-fig-box--hover .za-fig-bar, .za-fig-box--selected .za-fig-bar, .za-fig-crop-ready .za-fig-bar,
   .za-fig-bar:hover, .za-fig-bar:focus-within { opacity:1 }
 .za-fig-layer button { margin:0; padding:4px 7px; border:0; border-radius:14px; background:none;
   font:inherit; color:inherit; cursor:pointer; appearance:none }
 .za-fig-layer button:hover, .za-fig-layer button:focus-visible { background:#ffffff30 }
 .za-fig-layer .za-fig-crop, .za-fig-layer .za-fig-clear { display:inline-flex; align-items:center; justify-content:center; padding:3px 6px }
-.za-fig-layer .za-fig-crop svg { width:13px; height:13px; display:block }
+.za-fig-bar svg { width:13px; height:13px; display:block }
+.za-fig-layer button:disabled { cursor:progress; opacity:.65 }
+.za-fig-result { position:absolute; top:calc(100% + 3px); right:0; border-radius:8px; pointer-events:none;
+  padding:4px 7px; background:#15324e; color:white; max-width:210px; white-space:normal; width:max-content }
+.za-fig-result:empty { display:none }
+.za-fig-box:not(.za-fig-box--selected,.za-fig-box--hover,:focus-within) .za-fig-bar:not(:hover) :is(.za-fig-copy,.za-fig-save) { display:none }
 .za-fig-layer .za-fig-clear { display:none; font-size:13px; line-height:1; padding:3px 7px }
 .za-fig-box--selected .za-fig-clear, .za-fig-crop-ready .za-fig-clear { display:inline-flex }
 .za-fig-surface { pointer-events:auto; touch-action:none; overflow:hidden; outline:1.5px dashed #2978c6; z-index:6 }
@@ -204,8 +212,9 @@ function place(el: HTMLElement, [x, y, w, h]: Rect) {
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const XHTML_NS = "http://www.w3.org/1999/xhtml";
+const CROP_ICON = ["M4.6 1.8v9.6h9.6", "M1.8 4.6h9.6v9.6"];
 
-function cropIcon(doc: Document) {
+function toolIcon(doc: Document, paths: string[]) {
   const svg = doc.createElementNS(SVG_NS, "svg");
   svg.setAttribute("viewBox", "0 0 16 16");
   svg.setAttribute("fill", "none");
@@ -214,7 +223,7 @@ function cropIcon(doc: Document) {
   svg.setAttribute("stroke-linecap", "round");
   svg.setAttribute("stroke-linejoin", "round");
   svg.setAttribute("aria-hidden", "true");
-  for (const d of ["M4.6 1.8v9.6h9.6", "M1.8 4.6h9.6v9.6"]) {
+  for (const d of paths) {
     const p = doc.createElementNS(SVG_NS, "path");
     p.setAttribute("d", d);
     svg.append(p);
@@ -726,15 +735,62 @@ function mountPage(
     };
   }
 
+  function figureBar(crop: Crop) {
+    const bar = doc.createElement("div");
+    bar.className = "za-fig-bar";
+    // Small crops near the left margin still need a reachable toolbar.
+    bar.style.setProperty?.("--za-end", (crop.rect[0] + crop.rect[2]) * 100 + "cqw");
+    for (const name of ["pointerdown", "mousedown", "click"]) bar.addEventListener(name, (e) => e.stopPropagation());
+    const run = opts.exportFigure;
+    if (run) {
+      const result = doc.createElement("span");
+      result.className = "za-fig-result";
+      result.setAttribute("role", "status");
+      bar.append(result);
+      const copy = button(bar, "za-fig-copy", "", "Copy image to clipboard at high resolution");
+      const save = button(bar, "za-fig-save", "", "Save high-resolution PNG…");
+      copy.append(toolIcon(doc, ["M6 6h8v8H6z", "M10 3V2H2v8h1"]));
+      save.append(toolIcon(doc, ["M8 2v8m-3-3 3 3 3-3", "M2 11v3h12v-3"]));
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      for (const btn of [copy, save]) btn.addEventListener("click", async () => {
+        if (btn.disabled || !canUse()) return;
+        copy.disabled = save.disabled = true;
+        clearTimeout(timer);
+        result.textContent = "Exporting…";
+        const att = reader._item;
+        const ref = { libraryID: att.libraryID, itemKey: (att.parentItem ?? att).key, attachmentKey: att.key,
+          pageIndex: crop.pageIndex, pageLabel: crop.pageLabel, rect: crop.rect };
+        try {
+          result.textContent = await run(reader._window, ref, crop.label, btn === copy ? "copy" : "save") ?? "";
+        } catch (e: any) {
+          result.textContent = e?.message || "Could not export image";
+        } finally {
+          copy.disabled = save.disabled = false;
+          timer = setTimeout(() => { result.textContent = ""; }, 3500);
+        }
+      });
+    }
+    const handle = button(bar, "za-fig-drag", shortFigureLabel(crop.label), "Add " + crop.label + " to chat");
+    handle.addEventListener("click", async () => {
+      if (handle.disabled || !canUse()) return;
+      handle.disabled = true;
+      try { await add(crop); } finally { handle.disabled = false; }
+    });
+    return { bar, handle };
+  }
+
   function removeReadyCrop() {
     if (!readyCrop) return;
+    for (const { box } of boxes) box.hidden = false;
     readyCrop.disposeDrag();
     readyCrop.el.remove();
     readyCrop = null;
   }
 
   function mountReadyCrop(figure: FigureCandidate, rect: Box) {
-    removeReadyCrop();
+    clearVisualSelection();
+    // Only offer the crop's toolbar while it replaces the full figure.
+    for (const { box, candidate } of boxes) box.hidden = candidate === figure;
     const crop: Crop = {
       pageIndex: figure.pageIndex,
       pageLabel: figure.pageLabel,
@@ -745,17 +801,9 @@ function mountPage(
     const el = doc.createElement("div");
     el.className = "za-fig-crop-ready";
     place(el, rect);
-    const bar = doc.createElement("div");
-    bar.className = "za-fig-bar";
-    for (const name of ["pointerdown", "mousedown", "click"]) bar.addEventListener(name, (e) => e.stopPropagation());
-    const handle = button(bar, "za-fig-drag", shortFigureLabel(crop.label), "Add " + crop.label + " to chat");
-    handle.addEventListener("click", async () => {
-      if (handle.disabled || !canUse()) return;
-      handle.disabled = true;
-      try { await add(crop); } finally { handle.disabled = false; }
-    });
+    const { bar } = figureBar(crop);
     const reCrop = button(bar, "za-fig-crop", "", "Adjust crop (or hold C)");
-    reCrop.append(cropIcon(doc));
+    reCrop.append(toolIcon(doc, CROP_ICON));
     reCrop.addEventListener("click", () => {
       if (!canUse()) return;
       openCrop(figure, rect, "button");
@@ -808,25 +856,18 @@ function mountPage(
   }
 
   const boxes = candidates.map((c) => {
-    const box = doc.createElement("div"), bar = doc.createElement("div");
+    const box = doc.createElement("div");
     box.className = "za-fig-box";
     place(box, c.rect);
-    bar.className = "za-fig-bar";
-    for (const name of ["pointerdown", "mousedown", "click"]) bar.addEventListener(name, (e) => e.stopPropagation());
-    const handle = button(bar, "za-fig-drag", shortFigureLabel(c.label), "Add " + c.label + " to chat");
+    const { bar, handle } = figureBar(cropOf(c));
     handle.draggable = true;
     handle.addEventListener("dragstart", (e) => {
       if (!canUse()) return e.preventDefault();
       drag.start(e, handle, origin.key, c);
     });
     handle.addEventListener("dragend", () => drag.end(handle));
-    handle.addEventListener("click", async () => {
-      if (handle.disabled || !canUse()) return;
-      handle.disabled = true;
-      try { await add(cropOf(c)); } finally { handle.disabled = false; }
-    });
     const cropBtn = button(bar, "za-fig-crop", "", "Crop subfigure (or hold C)");
-    cropBtn.append(cropIcon(doc));
+    cropBtn.append(toolIcon(doc, CROP_ICON));
     cropBtn.addEventListener("click", () => {
       if (!canUse()) return;
       openCrop(c, null, "button");

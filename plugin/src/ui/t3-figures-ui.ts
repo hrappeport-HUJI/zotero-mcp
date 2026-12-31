@@ -1,7 +1,7 @@
 // "Figures" gallery popover for the composer toolbar.
 // Lists "On this page (p.N)" (with a Whole page card) and "Other pages",
 // renders selected figures via handle.renderFigure, and offers Adjust crop before attaching.
-import type { ContextChip, ZoteroRef } from "../types.ts";
+import type { ContextChip, ReadingHost, ZoteroRef } from "../types.ts";
 import type { FigureCandidate } from "../t3/contracts.ts";
 import { env, h, icon, setKids, svg } from "./dom.ts";
 import { openLightbox } from "./t3-lightbox.ts";
@@ -49,6 +49,7 @@ function imageSrc(img: FigureCandidate["thumbnail"]): string | null {
 export const FIGURE_DRAG_MIME = "application/x-zotero-figure";
 
 export interface FiguresPopoverCallbacks {
+  exportFigure?: ReadingHost["exportFigure"];
   listFigures?: ((opts?: { pageIndex?: number }) => Promise<readonly FigureCandidate[]>) | undefined;
   renderFigure?: ((candidate: {
     pageIndex: number;
@@ -71,7 +72,7 @@ export class T3FiguresPopover {
   private error = "";
   private candidates: readonly FigureCandidate[] = [];
   private busyId: string | null = null;
-  private pageCache = new Map<number, string>();
+  private pageCache = new Map<number, { src: string; ref: ZoteroRef }>();
   private seq = 0;
   private host: HTMLElement;
   private cb: FiguresPopoverCallbacks;
@@ -226,8 +227,8 @@ export class T3FiguresPopover {
     const lbRoot = this.cb.getLightboxRoot();
     if (!renderFn || !lbRoot || this.busyId) return;
     const seq = this.seq;
-    let fullPageSrc = this.pageCache.get(c.pageIndex) ?? null;
-    if (!fullPageSrc) {
+    let page = this.pageCache.get(c.pageIndex);
+    if (!page) {
       this.busyId = c.id;
       this.error = "";
       this.paint();
@@ -240,12 +241,13 @@ export class T3FiguresPopover {
           rect: [0, 0, 1, 1],
         });
         if (seq !== this.seq || !this.open) return;
-        fullPageSrc = imageSrc(pageChip.image);
+        const fullPageSrc = imageSrc(pageChip.image);
         if (!fullPageSrc) {
           this.error = "Could not render page for cropping.";
           return;
         }
-        this.pageCache.set(c.pageIndex, fullPageSrc);
+        page = { src: fullPageSrc, ref: pageChip.ref };
+        this.pageCache.set(c.pageIndex, page);
       } catch (e) {
         if (seq !== this.seq) return;
         this.error = e instanceof Error ? e.message : "Could not render page for cropping.";
@@ -258,7 +260,7 @@ export class T3FiguresPopover {
       }
     }
     if (seq !== this.seq || !this.open) return;
-    const curRef = this.cb.getCurrentPage()?.ref;
+    const curRef = page.ref.attachmentKey ? page.ref : this.cb.getCurrentPage()?.ref;
     const ref: ZoteroRef = {
       libraryID: curRef?.libraryID ?? 1,
       ...(curRef?.itemKey ? { itemKey: curRef.itemKey } : {}),
@@ -268,7 +270,8 @@ export class T3FiguresPopover {
     };
     openLightbox({
       root: lbRoot,
-      src: fullPageSrc,
+      src: page.src,
+      exportFigure: this.cb.exportFigure,
       label: c.label,
       pageLabel: c.pageLabel,
       caption: c.caption,

@@ -2,7 +2,7 @@
 // Shows ONLY active attachments (no "Sending now", no "In thread · N", no permanent "Preview exact message").
 // Clicking a thumbnail opens the shared Lightbox (with optional Adjust crop & Go to source);
 // clicking a quote chip expands it in place with an explicit Go to source button.
-import type { ContextChip, ZoteroRef } from "../types.ts";
+import type { ContextChip, ReadingHost, ZoteroRef } from "../types.ts";
 import { CHIP_ICON, clip, h, icon, setKids } from "./dom.ts";
 import { formatPageBadge, hasGenuinePdfRef, openLightbox } from "./t3-lightbox.ts";
 import type { NormRect } from "./t3-lightbox.ts";
@@ -10,6 +10,7 @@ import type { NormRect } from "./t3-lightbox.ts";
 const B64 = /^[A-Za-z0-9+/]+={0,2}$/;
 
 export interface ContextStripCallbacks {
+  exportFigure?: ReadingHost["exportFigure"];
   onOpen(ref: ZoteroRef): void;
   onRemoveChip?(chip: ContextChip): void;
   onAdjustCrop?(chip: ContextChip, normRect: NormRect): void;
@@ -167,6 +168,7 @@ export class T3ContextStrip {
       label,
       pageLabel: c.ref.pageLabel,
       ref,
+      exportFigure: this.cb.exportFigure,
       onOpen: (target) => this.cb.onOpen(target),
       onEnterCrop: useFullPageCrop ? (trigger) => this.cb.onStartCrop?.(c, trigger) : undefined,
       onAdjustCrop: useDirectCrop ? (rect) => this.cb.onAdjustCrop?.(c, rect) : undefined,

@@ -427,6 +427,7 @@ async function mountQuiet(
     listFigures?: (o?: { pageIndex?: number }) => Promise<readonly FigureCandidate[]>;
     renderFigure?: (c: { pageIndex: number; pageLabel: string; label: string; caption?: string; rect: readonly [number, number, number, number] }) => Promise<ContextChip>;
     composeText?: string;
+    exportFigure?: NonNullable<PanelHost["reading"]>["exportFigure"];
     markResult?: (action: string, ids: readonly string[]) => MarkResult;
     t3AutoAttach?: boolean;
     dropChips?: (data: DataTransfer) => Promise<ContextChip[]>;
@@ -581,6 +582,7 @@ async function mountQuiet(
   };
 
   const host = {
+    reading: { exportFigure: opts.exportFigure },
     currentContext: () => chips,
     onContextChange: (cb: () => void) => {
       contextListeners.add(cb);
@@ -776,6 +778,35 @@ test("Adjust crop in shared Lightbox emits normalized [x, y, w, h]", () => {
   app.querySelector(".t3-lb__apply-crop")!.click();
   assert.deepEqual(emitted, [0.25, 0.125, 0.5, 0.5]);
   assert.equal(app.querySelector(".t3-lb"), null, "lightbox closes after applying crop");
+});
+
+test("preview export uses the pending page crop without applying it, and recovers from errors", async () => {
+  const doc = new FakeDocument();
+  const app = doc.createElementNS("http://www.w3.org/1999/xhtml", "div") as FakeEl;
+  app.className = "zmc";
+  const ref = { libraryID: 1, itemKey: "PAPER123", attachmentKey: "PDF00001", pageIndex: 0, rect: [0, 0, 1, 1] as const };
+  const sent: unknown[] = [];
+  const lb = openLightbox({
+    root: app as unknown as HTMLElement, ref, label: "Fig 2", src: `data:image/png;base64,${TINY_PNG}`,
+    startCropping: true, initialCrop: [0.1, 0.1, 0.5, 0.5], onAdjustCrop: () => assert.fail("unexpected attach"),
+    exportFigure: async (selection, _, action) => {
+      sent.push([action, selection.rect]);
+      if (action === "save") throw new Error("Disk full");
+      return "Copied 8192 × 4096 px";
+    },
+  });
+  const run = async (button: string) => { app.querySelector(button)!.click(); await flush(); };
+  await run(".t3-lb__save-image");
+  assert.equal(app.querySelector(".t3-lb__result")!.textContent, "Disk full");
+  app.querySelector(".t3-lb__img")!.setRect({ left: 0, top: 0, width: 400, height: 200 });
+  const layer = app.querySelector(".t3-lb__crop-layer")!;
+  layer.dispatchEvent(new FakeEvent("pointerdown", { button: 0, clientX: 300, clientY: 100 }));
+  assert.equal(app.querySelector(".t3-lb__copy-image")!.disabled, true);
+  layer.dispatchEvent(new FakeEvent("pointerup", { button: 0, clientX: 100, clientY: 50 }));
+  await run(".t3-lb__copy-image");
+  assert.deepEqual(sent, [["save", [0.1, 0.1, 0.5, 0.5]], ["copy", [0.25, 0.25, 0.5, 0.25]]]);
+  assert.equal(app.querySelector(".t3-lb__result")!.textContent, "Copied 8192 × 4096 px");
+  lb.close();
 });
 
 test("T3FiguresPopover lists On this page + Whole page + Other pages and attaches rendered figure", async () => {
@@ -1058,6 +1089,7 @@ test("B1/B2: standalone popover classes (no .menu collision) and namespaced .t3-
 });
 
 test("B3: fig-card__crop renders full page [0,0,1,1], caches per page, and opens directly in crop mode with initialCrop", async () => {
+  const exports: ZoteroRef[] = [];
   const candidates: FigureCandidate[] = [
     {
       id: "f-p4", label: "Fig 2", pageIndex: 3, pageLabel: "4",
@@ -1067,6 +1099,7 @@ test("B3: fig-card__crop renders full page [0,0,1,1], caches per page, and opens
   ];
   const ctx = await mountQuiet(makeView(), {
     listFigures: async () => candidates,
+    exportFigure: async (ref) => { exports.push(ref); return null; },
     renderFigure: async (c) => ({
       id: `fig-${c.rect.join(",")}`,
       kind: "area",
@@ -1096,6 +1129,10 @@ test("B3: fig-card__crop renders full page [0,0,1,1], caches per page, and opens
   assert.equal(box.style.top, "20%");
   assert.equal(box.style.width, "50%");
   assert.equal(box.style.height, "30%");
+  lb.querySelector(".t3-lb__save-image")!.click();
+  await flush();
+  assert.deepEqual(exports, [{ libraryID: 1, itemKey: "BELL24", attachmentKey: "PDF00001", pageIndex: 3,
+    pageLabel: "4", rect: [0.1, 0.2, 0.5, 0.3] }]);
 
   // I4: pointerdown inside .t3-lb must NOT close T3FiguresPopover
   const ev = new FakeEvent("pointerdown", { bubbles: true });

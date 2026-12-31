@@ -1,7 +1,7 @@
 // The transcript's DOM. `Feed.update(state)` walks the messages, and only a message whose object changed
 // (applyEvent keeps untouched ones identical) is patched; inside it only the blocks that changed.
 // A streamed token therefore costs one MdView.set on the last block, whatever the length of the chat.
-import type { ChipSummary } from "../types.ts";
+import type { ChipSummary, ReadingHost } from "../types.ts";
 import type {
   AgentMark,
   Anchor,
@@ -45,14 +45,16 @@ export type { MsgActions };
 
 /** Without T3: sent pictures saved by the host (ChipSummary.imageId), shown as lazy thumbnails in the bubble. */
 export interface ReadingFeedHooks {
+  exportFigure?: ReadingHost["exportFigure"];
   loadSentImage(imageId: string): Promise<AttachmentImage | null>;
   lightboxRoot?(): HTMLElement | null;
 }
 
 /** What a sent-picture thumbnail needs: T3's hooks, or the stock adapter over ReadingFeedHooks. */
-type ThumbHooks = Pick<T3FeedHooks, "loadAttachment" | "lightboxRoot" | "sync">;
+type ThumbHooks = Pick<T3FeedHooks, "loadAttachment" | "lightboxRoot" | "sync" | "exportFigure">;
 
 export interface T3FeedHooks {
+  exportFigure?: ReadingHost["exportFigure"];
   loadVisual?: PaperHandle["loadVisual"];
   meta(id: string): RowMeta | undefined;
   request(requestId: string): RequestCard | undefined;
@@ -528,6 +530,7 @@ function renderUserThumb(
         pageLabel: chip.ref.pageLabel,
         caption: chip.text,
         ref,
+        exportFigure: t3.exportFigure,
         onOpen: (target) => actions.open(target),
         returnFocusTo: btn,
       });
@@ -657,7 +660,7 @@ function userView(
     // With reading hooks, pictures saved with the chat are thumbnails (lightbox, Go to source); everything else is a chip.
     const pics = reading ? m.chips.filter((c) => c.imageId) : [];
     const rest = m.chips.filter((c) => !pics.includes(c));
-    const hooks: ThumbHooks = { loadAttachment: (q) => reading!.loadSentImage(q.imageId ?? ""), lightboxRoot: () => reading?.lightboxRoot?.() ?? null };
+    const hooks: ThumbHooks = { loadAttachment: (q) => reading!.loadSentImage(q.imageId ?? ""), lightboxRoot: () => reading?.lightboxRoot?.() ?? null, exportFigure: reading?.exportFigure };
     const bubble = h("div.ubub", null,
       pics.length ? h("div.ubub__thumbs", null, pics.map((c, i) => renderUserThumb(c, c.slot ?? i, undefined, hooks, actions, cache, fallbackRoot))) : null,
       rest.length ? chipRow(rest, actions, !!reading) : null, h("p.ubub__text", null, m.text));

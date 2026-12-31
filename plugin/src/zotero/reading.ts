@@ -6,6 +6,7 @@ import { fault } from "../t3/wire.ts";
 import { pinnedSelection, savedAnnotationChip, viewStats } from "./context.ts";
 import { parseCaptionRef, renderFigureCrop, selectedFigure } from "./t3-figures.ts";
 import { FIGURE_DRAG_MS, installPdfFigureOverlays, type Crop } from "./t3-pdf-figures.ts";
+import { exportFigure } from "./figure-export.ts";
 import { PREFIX, prefs } from "./settings.ts";
 
 export function resolveOrigin(
@@ -239,7 +240,7 @@ export function registerReading(pluginID: string, show: (win: any) => void, acti
     Zotero.Reader.registerEventListener("createAnnotationContextMenu", menu, pluginID);
     observer = Zotero.Prefs?.registerObserver?.(`${PREFIX}settings`, () => { void publishLiveFigure(); }, true);
     dispose = installPdfFigureOverlays({
-      show, allowed, attach: attachFigure, setDropHover: setFigureDragHover,
+      show, allowed, attach: attachFigure, exportFigure, setDropHover: setFigureDragHover,
       setDragged: (figure) => { dragged = figure ? { figure, expires: Date.now() + FIGURE_DRAG_MS } : undefined; },
       select: (sel) => {
         selectedFigureState = sel;

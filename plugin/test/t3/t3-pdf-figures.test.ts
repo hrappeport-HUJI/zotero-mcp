@@ -2,7 +2,7 @@ import { PIN, DATA } from "./fixtures.ts";
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
-import type { ContextChip } from "../../src/types.ts";
+import type { ContextChip, ZoteroRef } from "../../src/types.ts";
 import type { DraggedFigure } from "../../src/t3/contracts.ts";
 
 import { consumeDraggedFigure, onLiveFigure, registerReading, waitForReadingClose } from "../../src/zotero/reading.ts";
@@ -75,6 +75,7 @@ test("any named reader tool except the pointer takes precedence", () => {
 
 // Sized nodes and actual event listeners keep this independent of a browser and a live Zotero profile.
 class NodeStub extends EventTarget {
+  hidden = false;
   children: NodeStub[] = [];
   parent?: NodeStub;
   ownerDocument: any;
@@ -239,15 +240,20 @@ function install(t: TestContext) {
   const shown: unknown[] = [], chips: ContextChip[] = [], drags: (DraggedFigure | null)[] = [];
   const selections: ({ origin: { key: string }; crop: Crop } | null)[] = [];
   const hovers: boolean[] = [];
+  const exports: { ref: ZoteroRef; label: string; action: string }[] = [];
   let active = true;
   const dispose = installPdfFigureOverlays({
     allowed: () => active, show: (win) => shown.push(win), setDragged: (fig) => drags.push(fig),
     attach: ({ paperKey, chip }) => { assert.equal(paperKey, "1:PAPER123"); chips.push(chip); },
     select: (sel) => selections.push(sel),
+    exportFigure: async (_win, ref, label, action) => {
+      exports.push({ ref, label, action });
+      return action === "copy" ? "Copied" : null;
+    },
     setDropHover: (h) => hovers.push(h),
   });
   t.after(() => { dispose(); Reflect.deleteProperty(globalThis, "Zotero"); });
-  return { ...fixture, shown, chips, drags, selections, hovers, dispose, deactivate: () => { active = false; } };
+  return { ...fixture, shown, chips, drags, selections, hovers, exports, dispose, deactivate: () => { active = false; } };
 }
 
 test("rendered pages mount once, survive a zoom, yield to the tool, and clean up on tab close and shutdown", async (t) => {
@@ -443,6 +449,36 @@ test("highlighted figure supports cross-iframe pointer drag to #zmc-panel and Es
   assert(!f.chromeRoot.find("za-fig-ghost"));
   assert.equal(f.hovers.at(-1), false);
   assert.equal(f.chips.length, 1);
+});
+
+test("reader exports the whole figure or the final crop without attaching or opening chat", async t => {
+  const f = install(t);
+  await tick();
+  const box = f.page.find("za-fig-box")!;
+  box.find("za-fig-copy")!.emit("click");
+  await tick();
+  assert.deepEqual(f.exports[0], { action: "copy", label: "Figure 2", ref: {
+    libraryID: 1, itemKey: "PAPER123", attachmentKey: "ATTACH12", pageIndex: 1, pageLabel: "ii", rect: [0.25, 0.25, 0.5, 0.25],
+  } });
+  assert.equal(box.find("za-fig-result")!.textContent, "Copied");
+  box.find("za-fig-crop")!.emit("click");
+  const surface = f.page.find("za-fig-surface")!;
+  surface.emit("pointerdown", { pointerId: 4, button: 0, clientX: 10, clientY: 20 });
+  surface.emit("pointerup", { pointerId: 4, clientX: 60, clientY: 70 });
+  const ready = f.page.find("za-fig-crop-ready")!;
+  assert.equal(box.hidden, true, "show only the crop's export controls");
+  ready.find("za-fig-save")!.emit("click");
+  await tick();
+  assert.equal(f.exports[1]?.action, "save");
+  assert.deepEqual(f.exports[1]?.ref.rect, f.selections.at(-1)?.crop.rect);
+  assert.notDeepEqual(f.exports[1]?.ref.rect, f.exports[0]?.ref.rect);
+  assert.equal(ready.find("za-fig-result")!.textContent, "");
+  ready.find("za-fig-clear")!.emit("click");
+  assert.equal(box.hidden, false);
+  f.deactivate();
+  box.find("za-fig-copy")!.emit("click");
+  assert.equal(f.exports.length, 2);
+  assert.equal(f.shown.length + f.chips.length, 0);
 });
 
 test("button crop auto-finalizes on draw, re-adjust supports 8-handle resize, move, Done/Enter, drag-to-chat, and Cancel/Escape", async (t) => {

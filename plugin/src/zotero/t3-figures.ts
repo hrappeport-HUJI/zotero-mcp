@@ -1,6 +1,6 @@
 // Geometry stays in the rotated, cropped viewport until the final render. No
 // annotations are created, and the reader needn't scroll to the selected page.
-import type { ContextChip } from "../types.ts";
+import type { ContextChip, ZoteroRef } from "../types.ts";
 import type { FigureCandidate, PaperHandle } from "../t3/contracts.ts";
 import type { Origin } from "../t3/papers.ts";
 import { fault } from "../t3/wire.ts";
@@ -111,7 +111,7 @@ export function mergeFigureRects(rects: readonly Rect[], captions: readonly Rect
   return groups.sort((a, b) => a[1] - b[1] || a[0] - b[0]);
 }
 
-function opened(origin: Origin) {
+function opened(origin: Pick<Origin, "key" | "attachmentKey">) {
   const [library, itemKey] = origin.key.split(":");
   const reader = Array.from<any>(Zotero.Reader._readers ?? []).find((r) => {
     try {
@@ -166,22 +166,34 @@ function canvasFor(frame: any, width: number, height: number) {
 function png(canvas: any) {
   return String(canvas.toDataURL("image/png")).split(",")[1]!;
 }
-async function renderCanvas(pdf: OpenPDF, page: any, rect: Rect, edge: number, deadline: number, recordImages = false) {
+// Vector artwork has no intrinsic pixel limit. Spend the entire canvas budget on the
+// selection, independently of zoom. 32 Mi pixels is 128 MiB for one RGBA surface.
+const EXPORT_PIXELS = 32 * 1024 * 1024;
+const EXPORT_EDGE = 16384;
+async function withRegion<T>(pdf: OpenPDF, page: any, rect: Rect, edge: number | "export", deadline: number,
+  use: (canvas: any) => T | Promise<T>, recordImages = false): Promise<T> {
   if (Date.now() >= deadline) throw fault("unsupported", "PDF operation timed out");
   page = unwrap(page);
   const [x, y, w, h] = rect;
   const baseVp = unwrap(page.getViewport(intoFrame(pdf.frame, { scale: 1 })));
   const { width, height } = baseVp;
-  const scale = edge / Math.max(width * w, height * h);
+  const long = Math.max(width * w, height * h);
+  const scale = edge === "export"
+    ? Math.min(EXPORT_EDGE / long, Math.sqrt(EXPORT_PIXELS / (width * w * height * h)))
+    : edge / long;
+  if (!(scale > 0 && Number.isFinite(scale))) throw fault("invalid", "Invalid PDF geometry");
   const viewport = unwrap(page.getViewport(intoFrame(pdf.frame, { scale, offsetX: -width * scale * x, offsetY: -height * scale * y })));
-  const { canvas, ctx } = canvasFor(pdf.frame, width * scale * w, height * scale * h);
+  const pixels = edge === "export" ? Math.floor : Math.round;
+  const { canvas, ctx } = canvasFor(pdf.frame, pixels(width * w * scale), pixels(height * h * scale));
   try {
+    // Zotero's PDF.js otherwise applies the reader's night/sepia palette to this canvas.
+    if (edge === "export") ctx.skipBlender = true;
     let task: any;
     await bounded(() => {
       task = unwrap(page.render(intoFrame(pdf.frame, { canvas, canvasContext: ctx, viewport, background: "#ffffff", recordImages })));
       return task.promise;
-    }, 4000, deadline, () => task?.cancel?.());
-    return recordImages ? "" : png(canvas);
+    }, edge === "export" ? 30000 : 4000, deadline, () => task?.cancel?.());
+    return await use(canvas);
   } finally {
     canvas.width = canvas.height = 0;
   }
@@ -213,7 +225,7 @@ async function render(pdf: OpenPDF, page: any, pageIndex: number, rect: Rect, ed
       // Reading Mode is optional. PDF.js uses the same rotated viewport.
     }
   }
-  return renderCanvas(pdf, page, rect, edge, deadline);
+  return withRegion(pdf, page, rect, edge, deadline, png);
 }
 
 function blockText(node: any): string {
@@ -324,7 +336,7 @@ async function discover(pdf: OpenPDF, page: any, index: number, blocks: any[] | 
   // PDF.js's page-level cache with positions relative to the crop.
   try {
     if (!page.imageCoordinates && (!rects.length || captions.length > rects.length))
-      await renderCanvas(pdf, page, whole, 320, deadline, true);
+      await withRegion(pdf, page, whole, 320, deadline, () => {}, true);
     for (const image of imageRegions(Array.from(page.imageCoordinates ?? []))) {
       if (!native.rects.some((r) => contains(r, image))) rects.push(image);
     }
@@ -466,14 +478,31 @@ export async function detectFigures(origin: Origin, opts: { pageIndex?: number; 
   return figures;
 }
 
-export async function renderFigureCrop(origin: Origin, candidate: Crop): Promise<ContextChip> {
-  const pdf = opened(origin);
-  const { pageIndex, pageLabel, rect } = candidate;
+async function figurePage(pdf: OpenPDF, pageIndex: number, rect: Rect) {
   if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= pdf.doc.numPages ||
     rect.length !== 4 || !rect.every(Number.isFinite) || rect[0] < 0 || rect[1] < 0 ||
     rect[2] <= 0 || rect[3] <= 0 || right(rect) > 1.000001 || bottom(rect) > 1.000001)
     throw fault("invalid", "Invalid figure bounds");
-  const page = unwrap(await bounded<any>(() => pdf.doc.getPage(pageIndex + 1), 3000));
+  return unwrap(await bounded<any>(() => pdf.doc.getPage(pageIndex + 1), 3000));
+}
+
+/** Go straight to PDF.js. The reader's renderRegionCrops cache and chat PNGs are preview-sized. */
+export async function renderFigurePNG(ref: ZoteroRef) {
+  const { itemKey, attachmentKey, pageIndex, rect } = ref;
+  if (!itemKey || !attachmentKey || pageIndex == null || !rect) throw new Error("Missing PDF selection");
+  const pdf = opened({ key: `${ref.libraryID}:${itemKey}`, attachmentKey });
+  const page = await figurePage(pdf, pageIndex, rect);
+  return withRegion(pdf, page, rect, "export", Infinity, async canvas => {
+    const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, "image/png"));
+    if (!blob?.size) throw new Error("Could not encode the figure as PNG");
+    return { width: canvas.width as number, height: canvas.height as number, bytes: new Uint8Array(await blob.arrayBuffer()) };
+  });
+}
+
+export async function renderFigureCrop(origin: Origin, candidate: Crop): Promise<ContextChip> {
+  const pdf = opened(origin);
+  const { pageIndex, pageLabel, rect } = candidate;
+  const page = await figurePage(pdf, pageIndex, rect);
   const data = await render(pdf, page, pageIndex, rect, MAX_EDGE);
   if (!data) throw fault("unsupported", "Cannot render this figure");
   const name = candidate.label.replace(/(?:\s*(?:·\s*|\()p\.\s*[^)·]+\)?)+$/i, "").trim();
